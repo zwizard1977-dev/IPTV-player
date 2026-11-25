@@ -1,0 +1,167 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Entity Validators
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'autoRefreshOnStart', 'preferredFormat', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'autoRefreshOnStart', 'preferredFormat', 'playerEngine', 'defaultEpgUrl', 'activeDeviceName', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.autoRefreshOnStart is bool
+        && data.preferredFormat in ['auto', 'm3u8', 'ts', 'mp4', 'mkv']
+        && (!('playerEngine' in data) || data.playerEngine in ['media3_exoplayer', 'media_kit', 'vlc'])
+        && (!('defaultEpgUrl' in data) || (data.defaultEpgUrl is string && data.defaultEpgUrl.size() <= 1000))
+        && (!('activeDeviceName' in data) || (data.activeDeviceName is string && data.activeDeviceName.size() <= 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlaylistSource(data, userId, playlistId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'sourceType', 'autoRefresh', 'channelCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'sourceType', 'url', 'username', 'macAddress', 'epgUrl', 'autoRefresh', 'channelCount', 'lastRefreshedIso', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == playlistId
+        && data.ownerId is string && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.sourceType in ['m3u_url', 'm3u_file', 'xtream', 'stalker']
+        && (!('url' in data) || (data.url is string && data.url.size() <= 1500))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 120))
+        && (!('macAddress' in data) || (data.macAddress is string && data.macAddress.size() <= 32))
+        && (!('epgUrl' in data) || (data.epgUrl is string && data.epgUrl.size() <= 1500))
+        && data.autoRefresh is bool
+        && data.channelCount is number && data.channelCount >= 0 && data.channelCount <= 100000
+        && (!('lastRefreshedIso' in data) || (data.lastRefreshedIso is string && data.lastRefreshedIso.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudBackup(data, userId, backupId) {
+      return data.keys().hasAll(['id', 'ownerId', 'label', 'isEncrypted', 'algorithm', 'cipherPayload', 'itemCount', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'label', 'isEncrypted', 'algorithm', 'salt', 'iv', 'cipherPayload', 'deviceName', 'itemCount', 'createdAt'])
+        && data.id is string && data.id == backupId
+        && data.ownerId is string && data.ownerId == userId
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.isEncrypted is bool
+        && data.algorithm in ['AES-256-GCM', 'NONE']
+        && (!('salt' in data) || (data.salt is string && data.salt.size() <= 128))
+        && (!('iv' in data) || (data.iv is string && data.iv.size() <= 128))
+        && data.cipherPayload is string && data.cipherPayload.size() >= 1 && data.cipherPayload.size() <= 400000
+        && (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 100))
+        && data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 50000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVaultKeyEntry(data, userId, keyId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'category', 'wrappedSecret', 'salt', 'iv', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'category', 'identifier', 'wrappedSecret', 'salt', 'iv', 'hint', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == keyId
+        && data.ownerId is string && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category in ['decryption_key', 'xtream_cred', 'stalker_mac', 'epg_token']
+        && (!('identifier' in data) || (data.identifier is string && data.identifier.size() <= 200))
+        && data.wrappedSecret is string && data.wrappedSecret.size() >= 1 && data.wrappedSecret.size() <= 4096
+        && data.salt is string && data.salt.size() >= 1 && data.salt.size() <= 128
+        && data.iv is string && data.iv.size() >= 1 && data.iv.size() <= 128
+        && (!('hint' in data) || (data.hint is string && data.hint.size() <= 160))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // User Profiles & Global Settings
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'autoRefreshOnStart', 'preferredFormat', 'playerEngine', 'defaultEpgUrl', 'activeDeviceName', 'updatedAt']);
+      allow delete: if false;
+
+      // Synced IPTV Playlists
+      match /playlists/{playlistId} {
+        allow get: if isValidId(userId) && isValidId(playlistId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(playlistId)
+          && isOwner(userId)
+          && isValidPlaylistSource(incoming(), userId, playlistId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(playlistId)
+          && isOwner(userId)
+          && isValidPlaylistSource(incoming(), userId, playlistId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'url', 'username', 'macAddress', 'epgUrl', 'autoRefresh', 'channelCount', 'lastRefreshedIso', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(playlistId) && isOwner(userId);
+      }
+
+      // Cloud Backups (Append-only or Delete)
+      match /backups/{backupId} {
+        allow get: if isValidId(userId) && isValidId(backupId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(backupId)
+          && isOwner(userId)
+          && isValidCloudBackup(incoming(), userId, backupId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(backupId) && isOwner(userId);
+      }
+
+      // In-App Password & Decryption Key Manager
+      match /vaultKeys/{keyId} {
+        allow get: if isValidId(userId) && isValidId(keyId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(keyId)
+          && isOwner(userId)
+          && isValidVaultKeyEntry(incoming(), userId, keyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(keyId)
+          && isOwner(userId)
+          && isValidVaultKeyEntry(incoming(), userId, keyId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'identifier', 'wrappedSecret', 'salt', 'iv', 'hint', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(keyId) && isOwner(userId);
+      }
+    }
+  }
+}

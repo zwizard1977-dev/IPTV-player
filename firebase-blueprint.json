@@ -1,0 +1,247 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Korisnički račun i globalne postavke sinkronizacije IPTV aplikacije.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "autoRefreshOnStart": {
+          "type": "boolean"
+        },
+        "preferredFormat": {
+          "type": "string",
+          "enum": ["auto", "m3u8", "ts", "mp4", "mkv"]
+        },
+        "playerEngine": {
+          "type": "string",
+          "enum": ["media3_exoplayer", "media_kit", "vlc"]
+        },
+        "defaultEpgUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "activeDeviceName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "autoRefreshOnStart", "preferredFormat", "createdAt", "updatedAt"]
+    },
+    "PlaylistSource": {
+      "title": "PlaylistSource",
+      "description": "Sinkronizirani IPTV izvor (M3U URL, lokalni M3U, Xtream Codes ili Stalker Portal).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["m3u_url", "m3u_file", "xtream", "stalker"]
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "macAddress": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "epgUrl": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "autoRefresh": {
+          "type": "boolean"
+        },
+        "channelCount": {
+          "type": "number"
+        },
+        "lastRefreshedIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "sourceType", "autoRefresh", "channelCount", "createdAt", "updatedAt"]
+    },
+    "CloudBackup": {
+      "title": "CloudBackup",
+      "description": "Sigurnosna kopija postavki i lista spremljena u oblak, s opcionalnom AES-256-GCM enkripcijom.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "isEncrypted": {
+          "type": "boolean"
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["AES-256-GCM", "NONE"]
+        },
+        "salt": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "cipherPayload": {
+          "type": "string",
+          "maxLength": 400000
+        },
+        "deviceName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "label", "isEncrypted", "algorithm", "cipherPayload", "itemCount", "createdAt"]
+    },
+    "VaultKeyEntry": {
+      "title": "VaultKeyEntry",
+      "description": "Zaštićeni unos u upravitelju lozinki i ključeva za dekripciju unutar aplikacije.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["decryption_key", "xtream_cred", "stalker_mac", "epg_token"]
+        },
+        "identifier": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "wrappedSecret": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "salt": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "hint": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "category", "wrappedSecret", "salt", "iv", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Privatni korisnički profil i postavke automatskog osvježavanja."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/PlaylistSource" },
+      "description": "Korisnički IPTV izvori sinkronizirani između uređaja."
+    },
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackup" },
+      "description": "Sigurnosne kopije postavki u oblaku (šifrirane ili nešifrirane)."
+    },
+    "/users/{userId}/vaultKeys/{keyId}": {
+      "schema": { "$ref": "#/entities/VaultKeyEntry" },
+      "description": "Ključevi za dekripciju i lozinke u upravitelju lozinki."
+    }
+  }
+}

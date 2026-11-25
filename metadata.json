@@ -1,0 +1,6 @@
+{
+  "name": "StreamVault IPTV",
+  "description": "IPTV, EPG, Xtream Codes i Stalker Portal upravitelj s enkriptiranim cloud sigurnosnim kopijama, upraviteljem ključeva i izvozom Flutter projekta.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
