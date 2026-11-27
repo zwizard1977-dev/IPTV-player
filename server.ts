@@ -1,16 +1,19 @@
 import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
-const MAX_TEXT_BYTES = 15 * 1024 * 1024; // 15 MB cap for M3U/XMLTV
+const MAX_TEXT_BYTES = 45 * 1024 * 1024; // 45 MB cap for compressed/plain M3U/XMLTV
+const MAX_DECOMPRESSED_BYTES = 120 * 1024 * 1024; // 120 MB cap after gunzip
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -38,7 +41,7 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+async function assertSafeExternalUrl(rawUrl: string, allowRtsp = false): Promise<URL> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -46,8 +49,15 @@ async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
     throw new Error('Neispravan format URL adrese.');
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Dozvoljeni su samo http:// i https:// protokoli.');
+  const allowedProtocols = allowRtsp
+    ? ['http:', 'https:', 'rtsp:', 'rtsps:']
+    : ['http:', 'https:'];
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(
+      allowRtsp
+        ? 'Dozvoljeni su samo http://, https://, rtsp:// i rtsps:// protokoli.'
+        : 'Dozvoljeni su samo http:// i https:// protokoli.',
+    );
   }
 
   const host = parsed.hostname.toLowerCase();
@@ -84,12 +94,13 @@ async function safeFetchWithMeta(
   targetUrl: string,
   init: RequestInit = {},
   maxRedirects = 3,
+  timeoutMs = 15000,
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = targetUrl;
   for (let i = 0; i <= maxRedirects; i++) {
     const safeUrl = await assertSafeExternalUrl(currentUrl);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(safeUrl.toString(), {
         ...init,
@@ -114,26 +125,46 @@ async function safeFetch(
   targetUrl: string,
   init: RequestInit = {},
   maxRedirects = 3,
+  timeoutMs = 15000,
 ): Promise<Response> {
-  const { response } = await safeFetchWithMeta(targetUrl, init, maxRedirects);
+  const { response } = await safeFetchWithMeta(targetUrl, init, maxRedirects, timeoutMs);
   return response;
 }
 
 async function readTextWithLimit(response: Response): Promise<string> {
   const contentLength = response.headers.get('content-length');
   if (contentLength && Number(contentLength) > MAX_TEXT_BYTES) {
-    throw new Error('Odgovor poslužitelja prelazi ograničenje od 15 MB.');
+    throw new Error('Odgovor poslužitelja prelazi ograničenje od 45 MB.');
   }
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > MAX_TEXT_BYTES) {
-    throw new Error('Odgovor poslužitelja prelazi ograničenje od 15 MB.');
+  const rawBuffer = Buffer.from(await response.arrayBuffer());
+  if (rawBuffer.byteLength > MAX_TEXT_BYTES) {
+    throw new Error('Odgovor poslužitelja prelazi ograničenje od 45 MB.');
   }
-  return new TextDecoder('utf-8').decode(buffer);
+  const isGzip = rawBuffer.byteLength >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b;
+  if (isGzip) {
+    try {
+      const unzipped = gunzipSync(rawBuffer, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+      return unzipped.toString('utf-8');
+    } catch {
+      throw new Error(
+        'Raspakiravanje .xml.gz datoteke nije uspjelo ili raspakirani sadržaj prelazi 120 MB.',
+      );
+    }
+  }
+  return rawBuffer.toString('utf-8');
 }
 
-function detectFormat(url: string): 'm3u8' | 'ts' | 'mp4' | 'mkv' | 'unknown' {
-  const lower = url.toLowerCase();
+function detectFormat(
+  url: string,
+): 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'mkv' | 'unknown' {
+  const lower = url.toLowerCase().trim();
   const clean = lower.split('?')[0];
+  if (lower.startsWith('rtsp://') || lower.startsWith('rtsps://')) {
+    return 'rtsp';
+  }
+  if (clean.endsWith('.mpd') || /[?&](?:type|output|format)=(?:mpd|dash)(?:&|$)/i.test(lower)) {
+    return 'dash';
+  }
   if (clean.endsWith('.m3u8') || /[?&](?:type|output|format)=m3u8(?:&|$)/i.test(lower)) {
     return 'm3u8';
   }
@@ -262,7 +293,7 @@ function parseM3uServer(rawText: string, sourceId: string) {
     contentType: 'live' | 'vod' | 'series';
     tvgId?: string;
     tvgName?: string;
-    format: 'm3u8' | 'ts' | 'mp4' | 'mkv' | 'unknown';
+    format: 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'mkv' | 'unknown';
   }> = [];
 
   let currentMeta: {
@@ -280,7 +311,12 @@ function parseM3uServer(rawText: string, sourceId: string) {
     if (line.startsWith('#EXTM3U')) {
       const epgMatch = line.match(/(?:url-tvg|x-tvg-url)=["']([^"']+)["']/i);
       if (epgMatch && epgMatch[1]) {
-        detectedEpgUrl = epgMatch[1].trim();
+        const candidates = epgMatch[1]
+          .split(',')
+          .map((u) => u.trim())
+          .filter(Boolean);
+        detectedEpgUrl =
+          candidates.find((u) => /^https?:\/\//i.test(u)) || candidates[0] || '';
       }
       continue;
     }
@@ -307,7 +343,12 @@ function parseM3uServer(rawText: string, sourceId: string) {
       continue;
     }
 
-    if (line.startsWith('http://') || line.startsWith('https://')) {
+    if (
+      line.startsWith('http://') ||
+      line.startsWith('https://') ||
+      line.startsWith('rtsp://') ||
+      line.startsWith('rtsps://')
+    ) {
       const meta = currentMeta || { name: `Kanal ${channels.length + 1}`, group: 'Općenito' };
       const chName = meta.name || `Kanal ${channels.length + 1}`;
       const contentType = detectContentType(meta.group, line, chName);
@@ -337,77 +378,308 @@ function parseM3uServer(rawText: string, sourceId: string) {
 }
 
 function parseXmltvDate(raw: string): number {
-  const match = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?/);
-  if (!match) return Date.now();
-  const [, y, m, d, hh, mm, ss, tz] = match;
-  const isoBase = `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
-  if (tz) {
-    const tzFormatted = `${tz.slice(0, 3)}:${tz.slice(3)}`;
-    return Date.parse(`${isoBase}${tzFormatted}`);
+  const trimmed = raw.trim();
+  const match = trimmed.match(
+    /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*([+-]\d{2}:?\d{2}|Z|UTC|GMT)?/i,
+  );
+  if (match) {
+    const [, y, m, d, hh, mm, ss = '00', rawTz] = match;
+    const isoBase = `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
+    if (!rawTz || /^(Z|UTC|GMT)$/i.test(rawTz)) {
+      return Date.parse(`${isoBase}Z`);
+    }
+    const cleanTz = rawTz.includes(':') ? rawTz : `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`;
+    return Date.parse(`${isoBase}${cleanTz}`);
   }
-  return Date.parse(`${isoBase}Z`);
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? NaN : parsed;
 }
 
 function decodeXmlEntities(text: string): string {
-  return text
+  const unwrapped = text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  return unwrapped
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&#39;|&apos;/g, "'")
+    .trim();
 }
 
-function parseXmltvServer(xml: string) {
+function normalizeEpgHintKey(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\.(hr|rs|srb|ba|bih|si|slo|mk|me|tv|com|net|org|eu|info)$/i, '')
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(
+      /^(?:hr|cro|hrvatska|srb|rs|bih|ba|slo|si|mk|mne|ex-yu|exyu|yu|eu|de|uk|us|it|vip|fhd|hd|uhd|4k)\s*[:|\-]+\s*/i,
+      '',
+    )
+    .replace(/(\d)(?:f?hd|uhd|4k|8k|sd|hevc)\b/gi, '$1')
+    .replace(/\b(?:hd|fhd|uhd|4k|8k|sd|hevc|h265|h264|vip|raw|50fps|60fps|backup|alt)\b/gi, ' ')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function parseXmltvServer(xml: string, channelHints?: string[]) {
+  const hintExact = new Set<string>();
+  const hintNorm = new Set<string>();
+  if (Array.isArray(channelHints)) {
+    for (const h of channelHints) {
+      if (typeof h !== 'string') continue;
+      const lower = h.trim().toLowerCase();
+      if (!lower) continue;
+      hintExact.add(lower);
+      const norm = normalizeEpgHintKey(lower);
+      if (norm.length >= 2) hintNorm.add(norm);
+    }
+  }
+  const hasHints = hintExact.size > 0 || hintNorm.size > 0;
+
   const channelNames = new Map<string, string>();
+  const channelIcons = new Map<string, string>();
+  const preferredChannelKeys = new Set<string>();
   const channelRegex = /<channel\s+[^>]*id=["']([^"']+)["'][^>]*>([\s\S]*?)<\/channel>/gi;
   let chMatch: RegExpExecArray | null;
   while ((chMatch = channelRegex.exec(xml)) !== null) {
     const id = decodeXmlEntities(chMatch[1]);
-    const dnMatch = chMatch[2].match(/<display-name[^>]*>([\s\S]*?)<\/display-name>/i);
-    if (dnMatch) {
-      channelNames.set(id, decodeXmlEntities(dnMatch[1].trim()));
+    const idLower = id.toLowerCase();
+    const dnRegex = /<display-name[^>]*>([\s\S]*?)<\/display-name>/gi;
+    let dnMatch: RegExpExecArray | null;
+    let firstDn = '';
+    let matchedHint =
+      hasHints && (hintExact.has(idLower) || hintNorm.has(normalizeEpgHintKey(idLower)));
+
+    while ((dnMatch = dnRegex.exec(chMatch[2])) !== null) {
+      const dn = decodeXmlEntities(dnMatch[1]);
+      if (!dn) continue;
+      if (!firstDn) firstDn = dn;
+      if (hasHints && !matchedHint) {
+        const dnLower = dn.toLowerCase();
+        if (hintExact.has(dnLower) || hintNorm.has(normalizeEpgHintKey(dnLower))) {
+          matchedHint = true;
+        }
+      }
+    }
+    if (firstDn && !channelNames.has(idLower)) {
+      channelNames.set(idLower, firstDn);
+    }
+    const iconMatch = chMatch[2].match(/<icon[^>]*\bsrc=["']([^"']+)["'][^>]*>/i);
+    if (iconMatch && iconMatch[1]) {
+      const iconUrl = decodeXmlEntities(iconMatch[1]);
+      if (/^https?:\/\//i.test(iconUrl) && !channelIcons.has(idLower)) {
+        channelIcons.set(idLower, iconUrl);
+      }
+    }
+    if (matchedHint) {
+      preferredChannelKeys.add(idLower);
     }
   }
 
-  const programs: Array<{
+  type ParsedProg = {
     id: string;
     channelId: string;
     channelName?: string;
+    channelIcon?: string;
     title: string;
     description?: string;
     category?: string;
     startMs: number;
     stopMs: number;
-  }> = [];
+  };
+
+  const matchedPrograms: ParsedProg[] = [];
+  const fallbackPrograms: ParsedProg[] = [];
 
   const progRegex = /<programme\s+([^>]*)>([\s\S]*?)<\/programme>/gi;
+  const now = Date.now();
+  const staleCutoff = now - 4 * 60 * 60 * 1000;
+  const futureCutoff = now + 48 * 60 * 60 * 1000;
+  const fallbackFutureCutoff = now + 18 * 60 * 60 * 1000;
+  const matchedPerChannel = new Map<string, number>();
+  const fallbackPerChannel = new Map<string, number>();
+  const MAX_MATCHED_PER_CHANNEL = 24;
+  const MAX_MATCHED_TOTAL = 18000;
+  const MAX_FALLBACK_PER_CHANNEL = hasHints ? 4 : 8;
+  const MAX_FALLBACK_TOTAL = hasHints ? 3000 : 18000;
+
   let pMatch: RegExpExecArray | null;
-  while ((pMatch = progRegex.exec(xml)) !== null && programs.length < 4000) {
+  while ((pMatch = progRegex.exec(xml)) !== null) {
+    if (
+      (hasHints && matchedPrograms.length >= MAX_MATCHED_TOTAL && fallbackPrograms.length >= MAX_FALLBACK_TOTAL) ||
+      (!hasHints && fallbackPrograms.length >= MAX_FALLBACK_TOTAL)
+    ) {
+      break;
+    }
+
     const attrs = pMatch[1];
-    const body = pMatch[2];
     const startAttr = attrs.match(/start=["']([^"']+)["']/i)?.[1];
     const stopAttr = attrs.match(/stop=["']([^"']+)["']/i)?.[1];
     const chanAttr = attrs.match(/channel=["']([^"']+)["']/i)?.[1];
-    if (!startAttr || !stopAttr || !chanAttr) continue;
+    if (!startAttr || !chanAttr) continue;
 
+    const startMs = parseXmltvDate(startAttr);
+    if (Number.isNaN(startMs)) continue;
+    let stopMs = stopAttr ? parseXmltvDate(stopAttr) : NaN;
+    if (Number.isNaN(stopMs)) {
+      stopMs = startMs + 60 * 60 * 1000;
+    }
+    if (stopMs < staleCutoff || startMs > futureCutoff) continue;
+
+    const channelId = decodeXmlEntities(chanAttr);
+    const chanKey = channelId.toLowerCase();
+    const isPreferred =
+      hasHints &&
+      (preferredChannelKeys.has(chanKey) ||
+        hintExact.has(chanKey) ||
+        hintNorm.has(normalizeEpgHintKey(chanKey)));
+
+    if (isPreferred) {
+      if (matchedPrograms.length >= MAX_MATCHED_TOTAL) continue;
+      const count = matchedPerChannel.get(chanKey) || 0;
+      if (count >= MAX_MATCHED_PER_CHANNEL) continue;
+      matchedPerChannel.set(chanKey, count + 1);
+    } else {
+      if (startMs > fallbackFutureCutoff) continue;
+      if (fallbackPrograms.length >= MAX_FALLBACK_TOTAL) continue;
+      const count = fallbackPerChannel.get(chanKey) || 0;
+      if (count >= MAX_FALLBACK_PER_CHANNEL) continue;
+      fallbackPerChannel.set(chanKey, count + 1);
+    }
+
+    const body = pMatch[2];
     const titleMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const descMatch = body.match(/<desc[^>]*>([\s\S]*?)<\/desc>/i);
     const catMatch = body.match(/<category[^>]*>([\s\S]*?)<\/category>/i);
-    const channelId = decodeXmlEntities(chanAttr);
+    const progIconMatch = body.match(/<icon[^>]*\bsrc=["']([^"']+)["'][^>]*>/i);
+    const progIconRaw = progIconMatch?.[1] ? decodeXmlEntities(progIconMatch[1]) : undefined;
+    const resolvedChannelIcon =
+      (progIconRaw && /^https?:\/\//i.test(progIconRaw) ? progIconRaw : undefined) ||
+      channelIcons.get(chanKey);
 
-    programs.push({
-      id: `epg_${programs.length + 1}`,
+    const item: ParsedProg = {
+      id: `epg_${matchedPrograms.length + fallbackPrograms.length + 1}`,
       channelId,
-      channelName: channelNames.get(channelId),
-      title: titleMatch ? decodeXmlEntities(titleMatch[1].trim()) : 'Bez naslova',
-      description: descMatch ? decodeXmlEntities(descMatch[1].trim()) : undefined,
-      category: catMatch ? decodeXmlEntities(catMatch[1].trim()) : undefined,
-      startMs: parseXmltvDate(startAttr),
-      stopMs: parseXmltvDate(stopAttr),
-    });
+      channelName: channelNames.get(chanKey),
+      channelIcon: resolvedChannelIcon,
+      title: titleMatch ? decodeXmlEntities(titleMatch[1]) || 'Bez naslova' : 'Bez naslova',
+      description: descMatch ? decodeXmlEntities(descMatch[1]).slice(0, 260) || undefined : undefined,
+      category: catMatch ? decodeXmlEntities(catMatch[1]) || undefined : undefined,
+      startMs,
+      stopMs,
+    };
+
+    if (isPreferred) {
+      matchedPrograms.push(item);
+    } else {
+      fallbackPrograms.push(item);
+    }
   }
 
-  return programs;
+  return hasHints ? [...matchedPrograms, ...fallbackPrograms] : fallbackPrograms;
+}
+
+interface PortalAccountInfo {
+  expDateIso?: string;
+  maxConnections?: number;
+  activeConnections?: number;
+  accountStatus?: string;
+}
+
+function parsePortalExpiryToIso(rawExp: unknown): string | undefined {
+  if (rawExp === null) return 'unlimited';
+  if (rawExp === undefined) return undefined;
+  const text = String(rawExp).trim();
+  if (!text) return undefined;
+  if (text === '0' || /^(unlimited|never|lifetime|neograni|bez\s*ograni)/i.test(text)) {
+    return 'unlimited';
+  }
+  if (/^0{4}-0{2}-0{2}/.test(text)) return undefined;
+  if (/^\d+$/.test(text)) {
+    const num = Number(text);
+    if (!Number.isFinite(num) || num <= 0) return 'unlimited';
+    const ms = num < 1e12 ? num * 1000 : num;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+  }
+  const euMatch = text.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+  if (euMatch) {
+    const [, dd, mm, yyyy, hh = '23', min = '59'] = euMatch;
+    const d = new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(min)));
+    return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+  }
+  const parsed = Date.parse(text);
+  if (!Number.isNaN(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return undefined;
+}
+
+function extractPortalCredentialsFromUrl(rawUrl: string): {
+  baseUrl: string;
+  username?: string;
+  password?: string;
+} | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    const baseDir = pathname.replace(/\/(?:get\.php|player_api\.php|xmltv\.php|playlist\.m3u8?)$/i, '');
+    const baseUrl = `${parsed.origin}${baseDir}`.replace(/\/+$/, '');
+
+    const qUser = parsed.searchParams.get('username')?.trim();
+    const qPass = parsed.searchParams.get('password')?.trim();
+    if (qUser && qPass) {
+      return { baseUrl, username: qUser, password: qPass };
+    }
+
+    const pathMatch = pathname.match(/^(.*?)\/(?:live|movie|series|playlist|get)\/([^/]+)\/([^/]+)/i);
+    if (pathMatch) {
+      const prefix = pathMatch[1] || '';
+      return {
+        baseUrl: `${parsed.origin}${prefix}`.replace(/\/+$/, ''),
+        username: decodeURIComponent(pathMatch[2]),
+        password: decodeURIComponent(pathMatch[3]),
+      };
+    }
+
+    return { baseUrl };
+  } catch {
+    return null;
+  }
+}
+
+function buildXmltvPlusUrl(
+  portalOrM3uUrl: string,
+  username?: string,
+  password?: string,
+): string | undefined {
+  const creds = extractPortalCredentialsFromUrl(portalOrM3uUrl);
+  if (!creds) return undefined;
+  const user = (username || creds.username || '').trim();
+  const pass = (password || creds.password || '').trim();
+  if (!user || !pass) return undefined;
+  return `${creds.baseUrl}/xmltv.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}&type=xml_plus`;
+}
+
+function extractXtreamAccountInfo(userInfo?: Record<string, unknown>): PortalAccountInfo | undefined {
+  if (!userInfo || typeof userInfo !== 'object') return undefined;
+  const expDateIso = parsePortalExpiryToIso(userInfo.exp_date);
+  const rawMax = userInfo.max_connections;
+  const parsedMax = rawMax !== undefined && rawMax !== null && rawMax !== '' ? Number(rawMax) : NaN;
+  const rawActive = userInfo.active_cons;
+  const parsedActive =
+    rawActive !== undefined && rawActive !== null && rawActive !== '' ? Number(rawActive) : NaN;
+  const accountStatus = userInfo.status ? String(userInfo.status) : undefined;
+  return {
+    expDateIso,
+    maxConnections: Number.isFinite(parsedMax) && parsedMax >= 0 ? parsedMax : undefined,
+    activeConnections: Number.isFinite(parsedActive) && parsedActive >= 0 ? parsedActive : undefined,
+    accountStatus,
+  };
 }
 
 async function startServer() {
@@ -426,18 +698,43 @@ async function startServer() {
         res.status(400).json({ error: 'URL adresa liste je obavezna.' });
         return;
       }
-      const response = await safeFetch(url, {
-        headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
-      });
+      const creds = extractPortalCredentialsFromUrl(url);
+      const xmlPlusEpgUrl = buildXmltvPlusUrl(url);
+
+      const m3uPromise = safeFetch(
+        url,
+        {
+          headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+        },
+        3,
+        30000,
+      );
+
+      const xtreamInfoPromise =
+        creds?.username && creds?.password
+          ? safeFetch(
+              `${creds.baseUrl}/player_api.php?username=${encodeURIComponent(
+                creds.username,
+              )}&password=${encodeURIComponent(creds.password)}`,
+              { headers: { 'User-Agent': 'Wizard-IPTV/1.0' } },
+            )
+              .then(async (r) => (r.ok ? ((await r.json()) as { user_info?: Record<string, unknown> }) : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+
+      const [response, xtreamMeta] = await Promise.all([m3uPromise, xtreamInfoPromise]);
       if (!response.ok) {
         res.status(502).json({ error: `Poslužitelj je vratio status ${response.status}.` });
         return;
       }
       const text = await readTextWithLimit(response);
       const parsed = parseM3uServer(text, sourceId || 'm3u_remote');
+      const accountInfo = extractXtreamAccountInfo(xtreamMeta?.user_info);
+
       res.json({
         channels: parsed.channels,
-        detectedEpgUrl: parsed.detectedEpgUrl,
+        detectedEpgUrl: xmlPlusEpgUrl || parsed.detectedEpgUrl,
+        accountInfo,
         fetchedAt: new Date().toISOString(),
       });
     } catch (err) {
@@ -466,14 +763,20 @@ async function startServer() {
       authUrl.searchParams.set('password', password.trim());
 
       const authRes = await safeFetch(authUrl.toString(), {
-        headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+        headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
       });
       if (!authRes.ok) {
         res.status(502).json({ error: `Xtream API greška: HTTP ${authRes.status}` });
         return;
       }
       const authJson = (await authRes.json()) as {
-        user_info?: { auth?: number; status?: string; exp_date?: string };
+        user_info?: Record<string, unknown> & {
+          auth?: number;
+          status?: string;
+          exp_date?: string | number | null;
+          max_connections?: string | number;
+          active_cons?: string | number;
+        };
       };
       if (!authJson.user_info || Number(authJson.user_info.auth) === 0) {
         res.status(401).json({ error: 'Neispravni Xtream Codes pristupni podaci.' });
@@ -697,10 +1000,14 @@ async function startServer() {
         : [];
 
       const channels = [...liveChannels, ...vodChannels, ...seriesChannels];
-      const epgUrl = `${base}/xmltv.php?username=${encodedUser}&password=${encodedPass}`;
+      const epgUrl =
+        buildXmltvPlusUrl(base, username.trim(), password.trim()) ||
+        `${base}/xmltv.php?username=${encodedUser}&password=${encodedPass}&type=xml_plus`;
+      const accountInfo = extractXtreamAccountInfo(authJson.user_info);
 
       res.json({
         userInfo: authJson.user_info,
+        accountInfo,
         channels,
         epgUrl,
         fetchedAt: new Date().toISOString(),
@@ -712,7 +1019,56 @@ async function startServer() {
     }
   });
 
-  // Stalker Portal (portal.php) connector with MAC authentication
+  async function parseStalkerJson<T>(res: Response): Promise<{ data: T | null; rawPreview: string }> {
+    try {
+      const text = await res.text();
+      const cleaned = text.replace(/^\uFEFF/, '').trim();
+      if (!cleaned) return { data: null, rawPreview: '' };
+      try {
+        return { data: JSON.parse(cleaned) as T, rawPreview: cleaned.slice(0, 140) };
+      } catch {
+        return { data: null, rawPreview: cleaned.slice(0, 140) };
+      }
+    } catch {
+      return { data: null, rawPreview: '' };
+    }
+  }
+
+  function buildStalkerCandidateEndpoints(rawPortalUrl: string): string[] {
+    const trimmed = rawPortalUrl.trim().replace(/\/+$/, '');
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const parsed = new URL(withScheme);
+    const origin = parsed.origin;
+    const pathNoSlash = parsed.pathname.replace(/\/+$/, '');
+    const candidates: string[] = [];
+    const push = (u: string) => {
+      if (u && !candidates.includes(u)) candidates.push(u);
+    };
+
+    const lowerPath = pathNoSlash.toLowerCase();
+    if (lowerPath.endsWith('.php')) {
+      push(`${origin}${pathNoSlash}`);
+    }
+    const basePath = pathNoSlash.replace(/\/[^/]*\.php$/i, '').replace(/\/c$/i, '');
+    if (lowerPath.endsWith('/c') || lowerPath.endsWith('/c/portal.php')) {
+      push(`${origin}${basePath}/server/load.php`);
+      push(`${origin}${basePath}/portal.php`);
+      push(`${origin}${basePath}/c/portal.php`);
+    } else if (!lowerPath.endsWith('.php')) {
+      push(`${origin}${pathNoSlash}/portal.php`);
+      push(`${origin}${pathNoSlash}/server/load.php`);
+      if (!lowerPath.includes('stalker_portal')) {
+        push(`${origin}${pathNoSlash}/stalker_portal/server/load.php`);
+        push(`${origin}${pathNoSlash}/stalker_portal/portal.php`);
+      }
+    }
+    push(`${origin}/portal.php`);
+    push(`${origin}/server/load.php`);
+    push(`${origin}/stalker_portal/server/load.php`);
+    return candidates.slice(0, 6);
+  }
+
+  // Stalker Portal (portal.php / server/load.php) connector with MAC authentication
   app.post('/api/iptv/stalker', async (req, res) => {
     try {
       const { portalUrl, macAddress, sourceId } = req.body as {
@@ -731,24 +1087,61 @@ async function startServer() {
       }
 
       const normalized = portalUrl.trim().replace(/\/+$/, '');
-      const endpoint = normalized.endsWith('.php') ? normalized : `${normalized}/portal.php`;
+      const candidates = buildStalkerCandidateEndpoints(normalized);
       const headers: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3',
-        Cookie: `mac=${encodeURIComponent(cleanMac)}; stb_lang=hr; timezone=Europe/Zagreb`,
+        Cookie: `mac=${encodeURIComponent(cleanMac)}; stb_lang=en; timezone=Europe/Zagreb`,
         'X-User-Agent': 'Model: MAG250; Link: WiFi',
+        Accept: '*/*',
+        Referer: `${normalized}/`,
       };
 
-      const handshakeUrl = `${endpoint}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`;
-      const hsRes = await safeFetch(handshakeUrl, { headers });
-      if (!hsRes.ok) {
-        res.status(502).json({ error: `Stalker handshake neuspješan (HTTP ${hsRes.status}).` });
-        return;
+      let endpoint = candidates[0];
+      let token: string | undefined;
+      let lastHttpStatus: number | null = null;
+      let sawHtmlResponse = false;
+      let lastFetchError: string | null = null;
+
+      for (const candidate of candidates) {
+        const handshakeUrl = `${candidate}?type=stb&action=handshake&token=&prehash=0&JsHttpRequest=1-xml`;
+        try {
+          const hsRes = await safeFetch(handshakeUrl, { headers }, 3, 8000);
+          lastHttpStatus = hsRes.status;
+          if (!hsRes.ok) continue;
+          const parsed = await parseStalkerJson<{ js?: { token?: string } }>(hsRes);
+          if (parsed.data?.js && typeof parsed.data.js === 'object' && parsed.data.js.token) {
+            endpoint = candidate;
+            token = String(parsed.data.js.token);
+            break;
+          }
+          if (parsed.rawPreview.startsWith('<')) {
+            sawHtmlResponse = true;
+          }
+        } catch (err) {
+          lastFetchError = err instanceof Error ? err.message : null;
+        }
       }
-      const hsJson = (await hsRes.json()) as { js?: { token?: string } };
-      const token = hsJson.js?.token;
+
       if (!token) {
-        res.status(401).json({ error: 'Stalker portal nije izdao token za ovu MAC adresu.' });
+        if (sawHtmlResponse) {
+          res.status(502).json({
+            error:
+              'Stalker portal je vratio HTML stranicu umjesto API odgovora. Provjerite točan URL portala (npr. .../portal.php ili .../c/) i je li MAC adresa aktivna.',
+          });
+          return;
+        }
+        if (lastHttpStatus && lastHttpStatus >= 400) {
+          res.status(502).json({
+            error: `Stalker handshake neuspješan (HTTP ${lastHttpStatus}). Provjerite URL portala ili MAC adresu.`,
+          });
+          return;
+        }
+        res.status(401).json({
+          error:
+            lastFetchError ||
+            'Stalker portal nije izdao token za ovu MAC adresu (provjerite URL portala i aktivnost MAC adrese).',
+        });
         return;
       }
 
@@ -757,53 +1150,149 @@ async function startServer() {
       const genresUrl = `${endpoint}?type=itv&action=get_genres&JsHttpRequest=1-xml`;
       const vodCatsUrl = `${endpoint}?type=vod&action=get_categories&JsHttpRequest=1-xml`;
       const vodListUrl = `${endpoint}?type=vod&action=get_ordered_list&p=1&JsHttpRequest=1-xml`;
+      const profileUrl = `${endpoint}?type=stb&action=get_profile&JsHttpRequest=1-xml`;
+      const accountInfoUrl = `${endpoint}?type=account_info&action=get_main_info&JsHttpRequest=1-xml`;
+      const epgInfoUrl = `${endpoint}?type=itv&action=get_epg_info&period=8&JsHttpRequest=1-xml`;
 
-      const [listRes, genresRes, vodCatsRes, vodListRes] = await Promise.all([
-        safeFetch(listUrl, { headers: authHeaders }),
-        safeFetch(genresUrl, { headers: authHeaders }).catch(() => null),
-        safeFetch(vodCatsUrl, { headers: authHeaders }).catch(() => null),
-        safeFetch(vodListUrl, { headers: authHeaders }).catch(() => null),
-      ]);
-      if (!listRes.ok) {
-        res.status(502).json({ error: `Dohvaćanje Stalker kanala nije uspjelo (HTTP ${listRes.status}).` });
+      const [listRes, genresRes, vodCatsRes, vodListRes, profileRes, accountInfoRes, epgInfoRes] =
+        await Promise.all([
+          safeFetch(listUrl, { headers: authHeaders }, 3, 12000).catch(() => null),
+          safeFetch(genresUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+          safeFetch(vodCatsUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+          safeFetch(vodListUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+          safeFetch(profileUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+          safeFetch(accountInfoUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+          safeFetch(epgInfoUrl, { headers: authHeaders }, 3, 8000).catch(() => null),
+        ]);
+
+      type StalkerChannelRaw = {
+        id: string | number;
+        name: string;
+        cmd: string;
+        logo?: string;
+        tv_genre_id?: string;
+        xmltv_id?: string;
+      };
+
+      let rawData: StalkerChannelRaw[] = [];
+      if (listRes && listRes.ok) {
+        const parsedList = await parseStalkerJson<{
+          js?: StalkerChannelRaw[] | { data?: StalkerChannelRaw[] };
+        }>(listRes);
+        if (Array.isArray(parsedList.data?.js)) {
+          rawData = parsedList.data.js;
+        } else if (parsedList.data?.js && Array.isArray(parsedList.data.js.data)) {
+          rawData = parsedList.data.js.data;
+        }
+      }
+
+      if (rawData.length === 0) {
+        const orderedUrl = `${endpoint}?type=itv&action=get_ordered_list&p=1&JsHttpRequest=1-xml`;
+        const orderedRes = await safeFetch(orderedUrl, { headers: authHeaders }, 3, 10000).catch(
+          () => null,
+        );
+        if (orderedRes && orderedRes.ok) {
+          const parsedOrdered = await parseStalkerJson<{
+            js?: StalkerChannelRaw[] | { data?: StalkerChannelRaw[] };
+          }>(orderedRes);
+          if (Array.isArray(parsedOrdered.data?.js)) {
+            rawData = parsedOrdered.data.js;
+          } else if (parsedOrdered.data?.js && Array.isArray(parsedOrdered.data.js.data)) {
+            rawData = parsedOrdered.data.js.data;
+          }
+        }
+      }
+
+      if (rawData.length === 0 && (!listRes || !listRes.ok)) {
+        res.status(502).json({
+          error: `Dohvaćanje Stalker kanala nije uspjelo${listRes ? ` (HTTP ${listRes.status})` : ''}.`,
+        });
         return;
       }
 
+      let stalkerAccountInfo: PortalAccountInfo | undefined;
+      const profileJson =
+        profileRes && profileRes.ok
+          ? (await parseStalkerJson<{ js?: Record<string, unknown> }>(profileRes)).data || {}
+          : {};
+      const acctJson =
+        accountInfoRes && accountInfoRes.ok
+          ? (await parseStalkerJson<{ js?: Record<string, unknown> }>(accountInfoRes)).data || {}
+          : {};
+      const mergedJs: Record<string, unknown> = {
+        ...(profileJson.js && typeof profileJson.js === 'object' ? profileJson.js : {}),
+        ...(acctJson.js && typeof acctJson.js === 'object' ? acctJson.js : {}),
+      };
+      const rawStalkerExp =
+        mergedJs.expire_billing_date ??
+        mergedJs.end_date ??
+        mergedJs.expire_date ??
+        mergedJs.exp_date ??
+        mergedJs.tariff_expired_date;
+      const rawStalkerMax =
+        mergedJs.max_connections ??
+        mergedJs.limit_connections ??
+        mergedJs.allowed_connections ??
+        mergedJs.max_online;
+      const parsedStalkerMax =
+        rawStalkerMax !== undefined && rawStalkerMax !== null && rawStalkerMax !== ''
+          ? Number(rawStalkerMax)
+          : 1;
+      const parsedStalkerStatus =
+        mergedJs.status === 1 || mergedJs.status === '1' || String(mergedJs.status).toLowerCase() === 'active'
+          ? 'Active'
+          : mergedJs.status !== undefined
+            ? String(mergedJs.status)
+            : undefined;
+      stalkerAccountInfo = {
+        expDateIso: parsePortalExpiryToIso(rawStalkerExp),
+        maxConnections:
+          Number.isFinite(parsedStalkerMax) && parsedStalkerMax >= 0 ? parsedStalkerMax : 1,
+        accountStatus: parsedStalkerStatus,
+      };
+
       const genreMap = new Map<string, string>();
       if (genresRes && genresRes.ok) {
-        const gJson = (await genresRes.json().catch(() => ({}))) as {
-          js?: Array<{ id: string | number; title: string }>;
-        };
-        for (const g of gJson.js || []) {
+        const gJson =
+          (
+            await parseStalkerJson<{
+              js?: Array<{ id: string | number; title: string }>;
+            }>(genresRes)
+          ).data || {};
+        for (const g of Array.isArray(gJson.js) ? gJson.js : []) {
           genreMap.set(String(g.id), g.title);
         }
       }
 
       const vodCatMap = new Map<string, string>();
       if (vodCatsRes && vodCatsRes.ok) {
-        const vcJson = (await vodCatsRes.json().catch(() => ({}))) as {
-          js?: Array<{ id: string | number; title: string }>;
-        };
-        for (const c of vcJson.js || []) {
+        const vcJson =
+          (
+            await parseStalkerJson<{
+              js?: Array<{ id: string | number; title: string }>;
+            }>(vodCatsRes)
+          ).data || {};
+        for (const c of Array.isArray(vcJson.js) ? vcJson.js : []) {
           vodCatMap.set(String(c.id), c.title);
         }
       }
 
-      const listJson = (await listRes.json()) as {
-        js?: {
-          data?: Array<{
-            id: string | number;
-            name: string;
-            cmd: string;
-            logo?: string;
-            tv_genre_id?: string;
-            xmltv_id?: string;
-          }>;
-        };
+      const sid = sourceId || 'stalker_1';
+      let portalOrigin = '';
+      try {
+        portalOrigin = new URL(endpoint).origin;
+      } catch {
+        portalOrigin = '';
+      }
+      const resolveStalkerLogo = (rawLogo?: string): string | undefined => {
+        const trimmed = (rawLogo || '').trim();
+        if (!trimmed) return undefined;
+        if (/^https?:\/\//i.test(trimmed)) return trimmed;
+        if (!portalOrigin) return undefined;
+        if (trimmed.startsWith('/')) return `${portalOrigin}${trimmed}`;
+        return `${portalOrigin}/stalker_portal/misc/logos/320/${trimmed.replace(/^\.\//, '')}`;
       };
 
-      const sid = sourceId || 'stalker_1';
-      const rawData = listJson.js?.data || [];
       const liveChannels = rawData.slice(0, 1500).map((item, idx) => {
         const cleanCmd = (item.cmd || '').replace(/^ffmpeg\s+/i, '').trim();
         const rawGenre = genreMap.get(String(item.tv_genre_id ?? ''));
@@ -812,7 +1301,7 @@ async function startServer() {
           sourceId: sid,
           name: item.name || `Stalker Kanal ${idx + 1}`,
           url: cleanCmd,
-          logo: item.logo || undefined,
+          logo: resolveStalkerLogo(item.logo),
           group: normalizeChannelCategory(rawGenre, item.name || '', cleanCmd, false),
           contentType: 'live' as const,
           tvgId: item.xmltv_id || String(item.id),
@@ -832,17 +1321,20 @@ async function startServer() {
         format: ReturnType<typeof detectFormat>;
       }> = [];
       if (vodListRes && vodListRes.ok) {
-        const vodJson = (await vodListRes.json().catch(() => ({}))) as {
-          js?: {
-            data?: Array<{
-              id: string | number;
-              name: string;
-              cmd?: string;
-              screenshot_uri?: string;
-              category_id?: string;
-            }>;
-          };
-        };
+        const vodJson =
+          (
+            await parseStalkerJson<{
+              js?: {
+                data?: Array<{
+                  id: string | number;
+                  name: string;
+                  cmd?: string;
+                  screenshot_uri?: string;
+                  category_id?: string;
+                }>;
+              };
+            }>(vodListRes)
+          ).data || {};
         const rawVod = vodJson.js?.data || [];
         rawVod.slice(0, 500).forEach((item, idx) => {
           const cleanCmd = (item.cmd || '').replace(/^ffmpeg\s+/i, '').trim();
@@ -854,7 +1346,7 @@ async function startServer() {
             sourceId: sid,
             name: item.name || `VOD Naslov ${idx + 1}`,
             url: cleanCmd,
-            logo: item.screenshot_uri || undefined,
+            logo: resolveStalkerLogo(item.screenshot_uri),
             group: normalizeChannelCategory(rawCat, item.name || '', cleanCmd, !isSer, isSer),
             contentType: isSer ? 'series' : 'vod',
             tvgId: undefined,
@@ -864,10 +1356,87 @@ async function startServer() {
       }
 
       const channels = [...liveChannels, ...vodChannels];
+      const stalkerChannelNameById = new Map<string, string>();
+      for (const ch of liveChannels) {
+        if (ch.tvgId) stalkerChannelNameById.set(ch.tvgId, ch.name);
+      }
+
+      const stalkerEpgPrograms: Array<{
+        id: string;
+        channelId: string;
+        channelName?: string;
+        title: string;
+        description?: string;
+        category?: string;
+        startMs: number;
+        stopMs: number;
+      }> = [];
+      if (epgInfoRes && epgInfoRes.ok) {
+        const epgJson =
+          (
+            await parseStalkerJson<{
+              js?: {
+                data?: Record<
+                  string,
+                  Array<{
+                    id?: string | number;
+                    ch_id?: string | number;
+                    name?: string;
+                    descr?: string;
+                    category?: string;
+                    start_timestamp?: number | string;
+                    stop_timestamp?: number | string;
+                    time?: string;
+                    time_to?: string;
+                  }>
+                >;
+              };
+            }>(epgInfoRes)
+          ).data || {};
+        const dataByCh = epgJson.js?.data;
+        if (dataByCh && typeof dataByCh === 'object' && !Array.isArray(dataByCh)) {
+          const nowMs = Date.now();
+          const minMs = nowMs - 4 * 60 * 60 * 1000;
+          const maxMs = nowMs + 24 * 60 * 60 * 1000;
+          for (const [chId, entries] of Object.entries(dataByCh)) {
+            if (!Array.isArray(entries)) continue;
+            for (const item of entries.slice(0, 12)) {
+              if (stalkerEpgPrograms.length >= 8000) break;
+              const startSec = Number(item.start_timestamp);
+              const stopSec = Number(item.stop_timestamp);
+              const startMs = Number.isFinite(startSec) && startSec > 0
+                ? startSec * 1000
+                : item.time
+                  ? Date.parse(item.time.replace(' ', 'T'))
+                  : NaN;
+              const stopMs = Number.isFinite(stopSec) && stopSec > 0
+                ? stopSec * 1000
+                : item.time_to
+                  ? Date.parse(item.time_to.replace(' ', 'T'))
+                  : startMs + 60 * 60 * 1000;
+              if (Number.isNaN(startMs) || Number.isNaN(stopMs)) continue;
+              if (stopMs < minMs || startMs > maxMs) continue;
+              const keyId = String(item.ch_id ?? chId);
+              stalkerEpgPrograms.push({
+                id: `${sid}_st_epg_${stalkerEpgPrograms.length + 1}`,
+                channelId: keyId,
+                channelName: stalkerChannelNameById.get(keyId),
+                title: item.name?.trim() || 'Bez naslova',
+                description: item.descr?.trim().slice(0, 1200) || undefined,
+                category: item.category?.trim() || undefined,
+                startMs,
+                stopMs,
+              });
+            }
+          }
+        }
+      }
 
       res.json({
         tokenPresent: true,
+        accountInfo: stalkerAccountInfo,
         channels,
+        epgPrograms: stalkerEpgPrograms,
         fetchedAt: new Date().toISOString(),
       });
     } catch (err) {
@@ -880,20 +1449,32 @@ async function startServer() {
   // Fetch & parse XMLTV EPG feed
   app.post('/api/iptv/fetch-epg', async (req, res) => {
     try {
-      const { url } = req.body as { url?: string };
+      const { url, channelHints } = req.body as {
+        url?: string;
+        channelHints?: string[];
+      };
       if (!url || typeof url !== 'string') {
         res.status(400).json({ error: 'EPG XMLTV URL adresa je obavezna.' });
         return;
       }
-      const response = await safeFetch(url, {
-        headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
-      });
+      const response = await safeFetch(
+        url,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Wizard-IPTV/1.0',
+            Accept: 'application/xml, text/xml, application/gzip, */*',
+          },
+        },
+        4,
+        45000,
+      );
       if (!response.ok) {
         res.status(502).json({ error: `EPG poslužitelj vratio je status ${response.status}.` });
         return;
       }
       const xml = await readTextWithLimit(response);
-      const programs = parseXmltvServer(xml);
+      const programs = parseXmltvServer(xml, channelHints);
       res.json({
         programs,
         fetchedAt: new Date().toISOString(),
@@ -913,6 +1494,29 @@ async function startServer() {
       return;
     }
 
+    if (/^rtsps?:\/\//i.test(rawUrl.trim())) {
+      try {
+        const safeRtsp = await assertSafeExternalUrl(rawUrl, true);
+        res.json({
+          ok: true,
+          status: 200,
+          contentType: 'application/x-rtsp',
+          format: 'rtsp',
+          isMpegTsVerified: false,
+          finalUrl: safeRtsp.toString(),
+        });
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          status: 400,
+          format: 'rtsp',
+          isMpegTsVerified: false,
+          error: err instanceof Error ? err.message : 'Nevažeći RTSP URL.',
+        });
+      }
+      return;
+    }
+
     try {
       const { response, finalUrl } = await safeFetchWithMeta(rawUrl, {
         headers: { 'User-Agent': 'Lavf/60.16.100' },
@@ -922,7 +1526,9 @@ async function startServer() {
       let unexpectedTextBody = false;
       let isMpegTsVerified = false;
 
-      if (contentType.includes('mpegurl') || contentType.includes('m3u')) {
+      if (contentType.includes('dash+xml')) {
+        detectedFormat = 'dash';
+      } else if (contentType.includes('mpegurl') || contentType.includes('m3u')) {
         detectedFormat = 'm3u8';
       } else if (contentType.includes('matroska') || contentType.includes('x-mkv')) {
         detectedFormat = 'mkv';
@@ -942,6 +1548,8 @@ async function startServer() {
             const headLower = headText.toLowerCase();
             if (headText.startsWith('#EXTM3U') || headText.includes('#EXT-X-')) {
               detectedFormat = 'm3u8';
+            } else if (headLower.includes('<mpd')) {
+              detectedFormat = 'dash';
             } else if (
               value[0] === 0x47 &&
               (value.length < 189 || value[188] === 0x47)
@@ -1154,6 +1762,65 @@ async function startServer() {
     }
   });
 
+  // Safe SSRF-checked picon/logo proxy so HTTP channel picons load cleanly over HTTPS
+  app.get('/api/iptv/picon', async (req, res) => {
+    const rawUrl = req.query.url;
+    if (typeof rawUrl !== 'string' || !rawUrl) {
+      res.status(400).end();
+      return;
+    }
+    try {
+      await assertSafeExternalUrl(rawUrl);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+    try {
+      const { response: upstream } = await safeFetchWithMeta(
+        rawUrl,
+        {
+          headers: {
+            'User-Agent': 'Wizard-IPTV/1.0',
+            Accept: 'image/*,*/*;q=0.8',
+          },
+        },
+        3,
+        10000,
+      );
+      if (!upstream.ok || !upstream.body) {
+        res.status(404).end();
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) {
+        res.status(415).end();
+        return;
+      }
+      const reader = upstream.body.getReader();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const MAX_PICON_BYTES = 1_500_000;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_PICON_BYTES) {
+            reader.cancel().catch(() => {});
+            res.status(413).end();
+            return;
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+      res.setHeader('Content-Type', ct && ct.startsWith('image/') ? ct : 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(Buffer.concat(chunks));
+    } catch {
+      if (!res.headersSent) res.status(404).end();
+    }
+  });
+
   // Xtream Codes series episodes lookup (get_series_info)
   app.post('/api/iptv/xtream-series-episodes', async (req, res) => {
     try {
@@ -1175,7 +1842,7 @@ async function startServer() {
       infoUrl.searchParams.set('series_id', String(seriesId));
 
       const infoRes = await safeFetch(infoUrl.toString(), {
-        headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+        headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
       });
       if (!infoRes.ok) {
         res.status(502).json({ error: `Xtream serija API greška: HTTP ${infoRes.status}` });
@@ -1258,6 +1925,15 @@ async function startServer() {
   });
 
   // IMDb poster + plot & short summary lookup for VOD and Series
+  interface ImdbRecommendedTitleResult {
+    imdbId?: string;
+    title: string;
+    year?: string;
+    posterUrl?: string;
+    imdbUrl?: string;
+    genres?: string[];
+  }
+
   interface ImdbLookupResult {
     imdbId?: string;
     title: string;
@@ -1273,9 +1949,88 @@ async function startServer() {
     director?: string;
     imdbUrl?: string;
     sourceLabel?: string;
+    similarTitles?: ImdbRecommendedTitleResult[];
+  }
+
+  interface ActorProfileResult {
+    name: string;
+    imdbId?: string;
+    photoUrl?: string;
+    birthDate?: string;
+    birthPlace?: string;
+    bio?: string;
+    imdbUrl?: string;
+    sourceLabel?: string;
+    filmography: Array<{
+      imdbId?: string;
+      title: string;
+      year?: string;
+      posterUrl?: string;
+      imdbUrl?: string;
+    }>;
   }
 
   const imdbCache = new Map<string, { expiresAt: number; data: ImdbLookupResult | null }>();
+  const actorCache = new Map<string, { expiresAt: number; data: ActorProfileResult | null }>();
+
+  const GENRE_HR_MAP: Record<string, string> = {
+    action: 'Akcija',
+    adventure: 'Avantura',
+    animated: 'Animirani',
+    animation: 'Animirani',
+    anime: 'Anime',
+    biography: 'Biografski',
+    biographical: 'Biografski',
+    comedy: 'Komedija',
+    'comedy drama': 'Komedija-drama',
+    crime: 'Kriminalistički',
+    'crime drama': 'Kriminalistička drama',
+    'crime thriller': 'Kriminalistički triler',
+    documentary: 'Dokumentarni',
+    drama: 'Drama',
+    espionage: 'Špijunski',
+    family: 'Obiteljski',
+    fantasy: 'Fantazija',
+    'film-noir': 'Film noir',
+    heist: 'Pljačkaški film',
+    history: 'Povijesni',
+    historical: 'Povijesni',
+    horror: 'Horor',
+    legal: 'Pravni',
+    medical: 'Medicinski',
+    music: 'Glazbeni',
+    musical: 'Mjuzikl',
+    mystery: 'Misterija',
+    'neo noir': 'Neo-noir',
+    'neo-noir': 'Neo-noir',
+    psychological: 'Psihološki',
+    'psychological thriller': 'Psihološki triler',
+    romance: 'Romantika',
+    romantic: 'Romantični',
+    'sci-fi': 'Znanstvena fantastika',
+    'science fiction': 'Znanstvena fantastika',
+    'science-fiction': 'Znanstvena fantastika',
+    short: 'Kratki film',
+    sport: 'Sportski',
+    sports: 'Sportski',
+    superhero: 'Superjunački',
+    supernatural: 'Nadnaravni',
+    thriller: 'Triler',
+    war: 'Ratni',
+    western: 'Vestern',
+  };
+
+  function translateGenreToHr(genre: string): string {
+    const trimmed = genre.trim();
+    if (!trimmed) return trimmed;
+    const lower = trimmed.toLowerCase();
+    if (GENRE_HR_MAP[lower]) return GENRE_HR_MAP[lower];
+    const stripped = lower
+      .replace(/\s+(?:films?|movies?|television\s+series|tv\s+series|series)$/i, '')
+      .trim();
+    if (GENRE_HR_MAP[stripped]) return GENRE_HR_MAP[stripped];
+    return trimmed;
+  }
 
   function stripHtmlTags(raw: string): string {
     return raw
@@ -1292,20 +2047,24 @@ async function startServer() {
     if (!text) return undefined;
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return undefined;
-    const sentences = clean.match(/[^.!?]+[.!?]+/g);
-    if (sentences && sentences.length > 0) {
+    const sentences = clean
+      .split(/(?<=(?<!\d)\.|[!?])\s+(?=[A-ZČĆĐŠŽ„"'(])/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (sentences.length > 0) {
       const firstTwo = sentences.slice(0, 2).join(' ').trim();
-      if (firstTwo.length <= 240) return firstTwo;
-      return `${sentences[0].trim().slice(0, 220)}${sentences[0].trim().length > 220 ? '…' : ''}`;
+      if (firstTwo.length <= 250) return firstTwo;
+      const first = sentences[0];
+      return first.length > 230 ? `${first.slice(0, 227)}…` : first;
     }
-    return clean.length > 220 ? `${clean.slice(0, 217)}…` : clean;
+    return clean.length > 230 ? `${clean.slice(0, 227)}…` : clean;
   }
 
   function cleanMediaTitle(rawTitle: string): { query: string; yearHint?: string } {
     const yearMatch = rawTitle.match(/\b(19\d{2}|20\d{2})\b/);
     let cleaned = rawTitle
       .replace(/\[[^\]]*\]/g, ' ')
-      .replace(/\((?:Serija\s*Test|VOD\s*Test|Test|VOD|FHD|UHD|4K|HD|SD|HR|EX-?YU|SUB|DUB|MKV|TS|MP4|HEVC|H\.?265|H\.?264|AAC|AC3|DTS|Multi)[^)]*\)/gi, ' ')
+      .replace(/\((?:Serija\s*Test|VOD\s*Test|VOD\s*Film|Test|VOD|FHD|UHD|4K|HD|SD|HR|EX-?YU|SUB|DUB|MKV|TS|MP4|HEVC|H\.?265|H\.?264|AAC|AC3|DTS|Multi)[^)]*\)/gi, ' ')
       .replace(/\bS\d{1,2}\s*E\d{1,2}\b/gi, ' ')
       .replace(/\b(?:Sezona|Season|Epizoda|Ep\.?)\s*\d+\b/gi, ' ')
       .replace(/\b(?:4K|UHD|FHD|HD|SD|1080p|720p|2160p|HEVC|H\.?265|H\.?264|x265|x264|AC3|EAC3|DTS|AAC|BLURAY|WEB-?DL|WEBRIP|HDR|SUB|HR|EXYU)\b/gi, ' ')
@@ -1320,16 +2079,103 @@ async function startServer() {
     return { query: cleaned, yearHint: yearMatch?.[1] };
   }
 
+  async function lookupImdbSuggestion(
+    queryText: string,
+    mode: 'vod' | 'series' | 'person' | 'any' = 'any',
+  ): Promise<{
+    imdbId?: string;
+    title?: string;
+    year?: string;
+    posterUrl?: string;
+    knownFor?: string;
+  } | null> {
+    const clean = queryText.trim();
+    if (!clean) return null;
+    const firstCharMatch = clean.toLowerCase().match(/[a-z0-9]/);
+    const bucket = firstCharMatch ? firstCharMatch[0] : 'x';
+    const slug = encodeURIComponent(clean.toLowerCase().replace(/\s+/g, '_'));
+    const res = await fetch(`https://v3.sg.media-imdb.com/suggestion/${bucket}/${slug}.json`, {
+      headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => null);
+    if (!res || !res.ok) return null;
+
+    interface SuggestEntry {
+      id?: string;
+      l?: string;
+      q?: string;
+      qid?: string;
+      y?: number;
+      s?: string;
+      i?: { imageUrl?: string };
+    }
+    const json = (await res.json().catch(() => ({}))) as { d?: SuggestEntry[] };
+    const entries = (json.d || []).filter((e) => {
+      if (!e.id) return false;
+      if (mode === 'person') return /^nm\d{5,12}$/.test(e.id);
+      return /^tt\d{5,12}$/.test(e.id);
+    });
+    if (entries.length === 0) return null;
+
+    entries.sort((a, b) => {
+      const score = (item: SuggestEntry) => {
+        let pts = 0;
+        if (item.i?.imageUrl) pts += 4;
+        if ((item.l || '').toLowerCase() === clean.toLowerCase()) pts += 5;
+        const qid = (item.qid || item.q || '').toLowerCase();
+        if (mode === 'series' && (qid.includes('series') || qid.includes('tv'))) pts += 4;
+        if (mode === 'vod' && (qid.includes('movie') || qid.includes('feature'))) pts += 4;
+        return pts;
+      };
+      return score(b) - score(a);
+    });
+
+    const top = entries[0];
+    return {
+      imdbId: top.id,
+      title: top.l,
+      year: top.y ? String(top.y) : undefined,
+      posterUrl: top.i?.imageUrl,
+      knownFor: top.s,
+    };
+  }
+
+  function makeBioExcerpt(text: string | undefined): string | undefined {
+    if (!text) return undefined;
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean) return undefined;
+    const sentences = clean
+      .split(/(?<=(?<!\d)\.|[!?])\s+(?=[A-ZČĆĐŠŽ„"'(])/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (sentences.length > 0) {
+      const firstThree = sentences.slice(0, 3).join(' ').trim();
+      if (firstThree.length <= 460) return firstThree;
+      const firstTwo = sentences.slice(0, 2).join(' ').trim();
+      return firstTwo.length <= 460 ? firstTwo : `${firstTwo.slice(0, 457)}…`;
+    }
+    return clean.length > 460 ? `${clean.slice(0, 457)}…` : clean;
+  }
+
   app.get('/api/iptv/imdb-metadata', async (req, res) => {
     const rawTitle = req.query.title;
     const rawType = req.query.type === 'series' ? 'series' : 'vod';
+    const isLite = req.query.lite === '1';
     if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
       res.status(400).json({ error: 'Nedostaje parametar title.' });
       return;
     }
 
     const { query: cleanedTitle, yearHint } = cleanMediaTitle(rawTitle);
-    const cacheKey = `${rawType}:${cleanedTitle.toLowerCase()}:${yearHint || ''}`;
+    const cacheKey = `${isLite ? 'lite' : 'full'}:${rawType}:${cleanedTitle.toLowerCase()}:${yearHint || ''}`;
+    const fullCacheKey = `full:${rawType}:${cleanedTitle.toLowerCase()}:${yearHint || ''}`;
+
+    const fullCached = imdbCache.get(fullCacheKey);
+    if (fullCached && fullCached.expiresAt > Date.now()) {
+      res.json({ metadata: fullCached.data });
+      return;
+    }
+
     const cached = imdbCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json({ metadata: cached.data });
@@ -1354,7 +2200,7 @@ async function startServer() {
 
       let bestItem: ImdbSuggestionItem | null = null;
       const suggestRes = await fetch(imdbSuggestUrl, {
-        headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+        headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
         signal: AbortSignal.timeout(5000),
       }).catch(() => null);
 
@@ -1387,28 +2233,52 @@ async function startServer() {
       let title = bestItem?.l || cleanedTitle;
       let year = bestItem?.y ? String(bestItem.y) : yearHint;
       let posterUrl = bestItem?.i?.imageUrl || undefined;
-      let cast = bestItem?.s
+      const initialCast = bestItem?.s
         ? bestItem.s
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean)
-        : undefined;
+        : [];
+      const castSet = new Set<string>(initialCast);
       let genres: string[] | undefined;
+      let rawGenresEn: string[] = [];
       let rating: string | undefined;
       let runtime: string | undefined;
+      let director: string | undefined;
       let plot: string | undefined;
       let sourceLabel = imdbId ? 'IMDb' : undefined;
+      let similarTitles: ImdbRecommendedTitleResult[] = [];
 
-      // 1. For Series (or TV hits), query TVmaze by IMDb ID or title for rich summary/rating/genres/poster
+      if (isLite) {
+        const liteResult: ImdbLookupResult | null =
+          imdbId || posterUrl
+            ? {
+                imdbId,
+                title,
+                year,
+                posterUrl,
+                imdbUrl: imdbId ? `https://www.imdb.com/title/${imdbId}/` : undefined,
+                sourceLabel: 'IMDb',
+              }
+            : null;
+        imdbCache.set(cacheKey, {
+          expiresAt: Date.now() + 1000 * 60 * 60 * 6,
+          data: liteResult,
+        });
+        res.json({ metadata: liteResult });
+        return;
+      }
+
+      // 1. For Series (or TV hits), query TVmaze by IMDb ID or title with cast embed
       const isTvCandidate =
         rawType === 'series' ||
         /series|tv/i.test(bestItem?.qid || bestItem?.q || '');
       if (isTvCandidate) {
         const tvmazeUrl = imdbId
-          ? `https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}`
-          : `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(cleanedTitle)}`;
+          ? `https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}&embed=cast`
+          : `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(cleanedTitle)}&embed=cast`;
         const tvRes = await fetch(tvmazeUrl, {
-          headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+          headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
           signal: AbortSignal.timeout(4500),
         }).catch(() => null);
         if (tvRes && tvRes.ok) {
@@ -1421,6 +2291,9 @@ async function startServer() {
             rating?: { average?: number | null };
             image?: { original?: string; medium?: string };
             summary?: string;
+            _embedded?: {
+              cast?: Array<{ person?: { name?: string } }>;
+            };
           } | null;
           if (tvData) {
             if (!bestItem?.l && tvData.name) title = tvData.name;
@@ -1428,7 +2301,10 @@ async function startServer() {
               posterUrl = tvData.image.original || tvData.image.medium;
             }
             if (!year && tvData.premiered) year = tvData.premiered.slice(0, 4);
-            if (tvData.genres && tvData.genres.length > 0) genres = tvData.genres;
+            if (tvData.genres && tvData.genres.length > 0) {
+              rawGenresEn = tvData.genres;
+              genres = tvData.genres.map(translateGenreToHr);
+            }
             if (tvData.rating?.average) rating = String(tvData.rating.average);
             const rt = tvData.averageRuntime || tvData.runtime;
             if (rt) runtime = `${rt} min`;
@@ -1436,18 +2312,23 @@ async function startServer() {
               plot = stripHtmlTags(tvData.summary);
               sourceLabel = imdbId ? 'IMDb · TVmaze' : 'TVmaze';
             }
+            for (const c of tvData._embedded?.cast || []) {
+              const actorName = c.person?.name?.trim();
+              if (actorName && castSet.size < 8) castSet.add(actorName);
+            }
           }
         }
       }
 
-      // 2. Query Wikidata by IMDb ID (P345) -> Croatian/English Wikipedia summaries for rich plot
+      // 2. Query Wikidata by IMDb ID (P345) -> Croatian/Regional Wikipedia summaries, director, cast, genres & duration
+      let foundCroatianWiki = false;
       if (imdbId) {
-        const sparql = `SELECT ?hrwiki ?enwiki WHERE { ?item wdt:P345 "${imdbId}" . OPTIONAL { ?hrwiki schema:about ?item ; schema:isPartOf <https://hr.wikipedia.org/> } OPTIONAL { ?enwiki schema:about ?item ; schema:isPartOf <https://en.wikipedia.org/> } } LIMIT 1`;
+        const sparql = `SELECT ?hrwiki ?shwiki ?bswiki ?enwiki (SAMPLE(?dirLabel) AS ?directorLabel) (GROUP_CONCAT(DISTINCT ?actorLabel; separator="|") AS ?actorsList) (GROUP_CONCAT(DISTINCT ?genreLabel; separator="|") AS ?genresHr) (SAMPLE(?dur) AS ?duration) WHERE { ?item wdt:P345 "${imdbId}" . OPTIONAL { ?hrwiki schema:about ?item ; schema:isPartOf <https://hr.wikipedia.org/> } OPTIONAL { ?shwiki schema:about ?item ; schema:isPartOf <https://sh.wikipedia.org/> } OPTIONAL { ?bswiki schema:about ?item ; schema:isPartOf <https://bs.wikipedia.org/> } OPTIONAL { ?enwiki schema:about ?item ; schema:isPartOf <https://en.wikipedia.org/> } OPTIONAL { ?item wdt:P57 ?dir . ?dir rdfs:label ?dirLabel . FILTER(LANG(?dirLabel) IN ("hr","en")) } OPTIONAL { ?item wdt:P161 ?act . ?act rdfs:label ?actorLabel . FILTER(LANG(?actorLabel) IN ("hr","en")) } OPTIONAL { ?item wdt:P136 ?g . ?g rdfs:label ?genreLabel . FILTER(LANG(?genreLabel) IN ("hr","en")) } OPTIONAL { ?item wdt:P2047 ?dur } } GROUP BY ?hrwiki ?shwiki ?bswiki ?enwiki LIMIT 1`;
         const wdRes = await fetch(
           `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`,
           {
             headers: {
-              'User-Agent': 'StreamVault-IPTV/1.0',
+              'User-Agent': 'Wizard-IPTV/1.0',
               Accept: 'application/sparql-results+json',
             },
             signal: AbortSignal.timeout(4500),
@@ -1459,15 +2340,50 @@ async function startServer() {
             results?: {
               bindings?: Array<{
                 hrwiki?: { value?: string };
+                shwiki?: { value?: string };
+                bswiki?: { value?: string };
                 enwiki?: { value?: string };
+                directorLabel?: { value?: string };
+                actorsList?: { value?: string };
+                genresHr?: { value?: string };
+                duration?: { value?: string };
               }>;
             };
           } | null;
           const binding = wdJson?.results?.bindings?.[0];
+          if (binding?.directorLabel?.value) {
+            director = binding.directorLabel.value;
+          }
+          if (binding?.actorsList?.value) {
+            for (const actorName of binding.actorsList.value.split('|')) {
+              const cleanedActor = actorName.trim();
+              if (cleanedActor && castSet.size < 8) {
+                castSet.add(cleanedActor);
+              }
+            }
+          }
+          if (!genres && binding?.genresHr?.value) {
+            const rawList = binding.genresHr.value
+              .split('|')
+              .map((g) => g.trim())
+              .filter(Boolean);
+            rawGenresEn = rawList;
+            const parsedGenres = Array.from(
+              new Set(rawList.map((g) => translateGenreToHr(g)).filter(Boolean)),
+            ).slice(0, 3);
+            if (parsedGenres.length > 0) genres = parsedGenres;
+          }
+          if (!runtime && binding?.duration?.value) {
+            const mins = Math.round(Number(binding.duration.value));
+            if (Number.isFinite(mins) && mins > 0) runtime = `${mins} min`;
+          }
+
           const wikiLinks = [
-            { url: binding?.hrwiki?.value, lang: 'hr' },
-            { url: binding?.enwiki?.value, lang: 'en' },
-          ].filter((x): x is { url: string; lang: string } => Boolean(x.url));
+            { url: binding?.hrwiki?.value, lang: 'hr', label: 'IMDb · Hrvatski opis' },
+            { url: binding?.bswiki?.value, lang: 'bs', label: 'IMDb · Regionalni opis' },
+            { url: binding?.shwiki?.value, lang: 'sh', label: 'IMDb · Regionalni opis' },
+            { url: binding?.enwiki?.value, lang: 'en', label: 'IMDb · Izvorni opis' },
+          ].filter((x): x is { url: string; lang: string; label: string } => Boolean(x.url));
 
           for (const wiki of wikiLinks) {
             try {
@@ -1477,7 +2393,7 @@ async function startServer() {
               const summaryRes = await fetch(
                 `https://${wiki.lang}.wikipedia.org/api/rest_v1/page/summary/${pageTitle}`,
                 {
-                  headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+                  headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
                   signal: AbortSignal.timeout(4000),
                 },
               ).catch(() => null);
@@ -1489,7 +2405,8 @@ async function startServer() {
                 } | null;
                 if (summaryJson?.extract) {
                   plot = summaryJson.extract.trim();
-                  sourceLabel = wiki.lang === 'hr' ? 'IMDb · Wikipedia HR' : 'IMDb · Wikipedia';
+                  sourceLabel = wiki.label;
+                  foundCroatianWiki = wiki.lang === 'hr' || wiki.lang === 'bs' || wiki.lang === 'sh';
                   if (!posterUrl) {
                     posterUrl = summaryJson.originalimage?.source || summaryJson.thumbnail?.source;
                   }
@@ -1503,7 +2420,56 @@ async function startServer() {
         }
       }
 
-      // 3. Fallback Wikipedia search if still missing plot
+      // 3. If no Croatian/regional plot yet, search hr.wikipedia.org first, then en.wikipedia.org
+      if (!foundCroatianWiki) {
+        const hrSearchRes = await fetch(
+          `https://hr.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            cleanedTitle,
+          )}&format=json&srlimit=1`,
+          {
+            headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+            signal: AbortSignal.timeout(3500),
+          },
+        ).catch(() => null);
+
+        if (hrSearchRes && hrSearchRes.ok) {
+          const hrJson = (await hrSearchRes.json().catch(() => null)) as {
+            query?: { search?: Array<{ title?: string }> };
+          } | null;
+          const hrTitle = hrJson?.query?.search?.[0]?.title;
+          if (
+            hrTitle &&
+            (hrTitle.toLowerCase().includes(cleanedTitle.toLowerCase()) ||
+              cleanedTitle.toLowerCase().includes(hrTitle.toLowerCase()))
+          ) {
+            const sumRes = await fetch(
+              `https://hr.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+                hrTitle.replace(/\s+/g, '_'),
+              )}`,
+              {
+                headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+                signal: AbortSignal.timeout(3500),
+              },
+            ).catch(() => null);
+            if (sumRes && sumRes.ok) {
+              const sumJson = (await sumRes.json().catch(() => null)) as {
+                extract?: string;
+                thumbnail?: { source?: string };
+                originalimage?: { source?: string };
+              } | null;
+              if (sumJson?.extract) {
+                plot = sumJson.extract.trim();
+                sourceLabel = imdbId ? 'IMDb · Hrvatski opis' : 'Hrvatski opis';
+                foundCroatianWiki = true;
+              }
+              if (!posterUrl) {
+                posterUrl = sumJson?.originalimage?.source || sumJson?.thumbnail?.source;
+              }
+            }
+          }
+        }
+      }
+
       if (!plot) {
         const searchSuffix = rawType === 'series' ? 'TV series' : 'film';
         const wikiSearchRes = await fetch(
@@ -1511,7 +2477,7 @@ async function startServer() {
             `${cleanedTitle} ${year || searchSuffix}`,
           )}&format=json&srlimit=1`,
           {
-            headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+            headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
             signal: AbortSignal.timeout(4000),
           },
         ).catch(() => null);
@@ -1527,7 +2493,7 @@ async function startServer() {
                 foundTitle.replace(/\s+/g, '_'),
               )}`,
               {
-                headers: { 'User-Agent': 'StreamVault-IPTV/1.0' },
+                headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
                 signal: AbortSignal.timeout(4000),
               },
             ).catch(() => null);
@@ -1539,7 +2505,7 @@ async function startServer() {
               } | null;
               if (sumJson?.extract) {
                 plot = sumJson.extract.trim();
-                sourceLabel = imdbId ? 'IMDb · Wikipedia' : 'Wikipedia';
+                sourceLabel = imdbId ? 'IMDb · Izvorni opis' : 'Izvorni opis';
               }
               if (!posterUrl) {
                 posterUrl = sumJson?.originalimage?.source || sumJson?.thumbnail?.source;
@@ -1549,6 +2515,157 @@ async function startServer() {
         }
       }
 
+      // 4. Similar-theme recommendations (TVmaze by genre for series, Wikidata director/cast or Wikipedia morelike for movies)
+      try {
+        if (isTvCandidate) {
+          const genreQuery = rawGenresEn[0] || cleanedTitle;
+          const tvSimRes = await fetch(
+            `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(genreQuery)}`,
+            {
+              headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+              signal: AbortSignal.timeout(3500),
+            },
+          ).catch(() => null);
+          if (tvSimRes && tvSimRes.ok) {
+            const tvMatches = (await tvSimRes.json().catch(() => [])) as Array<{
+              show?: {
+                name?: string;
+                premiered?: string;
+                genres?: string[];
+                externals?: { imdb?: string };
+                image?: { medium?: string; original?: string };
+              };
+            }>;
+            for (const item of tvMatches) {
+              const show = item.show;
+              if (!show?.name) continue;
+              if (show.name.toLowerCase() === title.toLowerCase()) continue;
+              if (imdbId && show.externals?.imdb === imdbId) continue;
+              similarTitles.push({
+                imdbId: show.externals?.imdb || undefined,
+                title: show.name,
+                year: show.premiered?.slice(0, 4),
+                posterUrl: show.image?.medium || show.image?.original,
+                imdbUrl: show.externals?.imdb
+                  ? `https://www.imdb.com/title/${show.externals.imdb}/`
+                  : undefined,
+                genres: show.genres?.slice(0, 2).map(translateGenreToHr),
+              });
+              if (similarTitles.length >= 6) break;
+            }
+          }
+        } else if (imdbId) {
+          const simSparql = `SELECT ?otherImdb (SAMPLE(?tHr) AS ?titleHr) (SAMPLE(?tEn) AS ?titleEn) (YEAR(MIN(?date)) AS ?yr) ?sl WHERE { ?src wdt:P345 "${imdbId}" ; wdt:P57 ?dir . ?other wdt:P57 ?dir ; wdt:P345 ?otherImdb ; wikibase:sitelinks ?sl . FILTER(?other != ?src) OPTIONAL { ?other rdfs:label ?tHr . FILTER(LANG(?tHr)="hr") } OPTIONAL { ?other rdfs:label ?tEn . FILTER(LANG(?tEn) IN ("en","mul")) } OPTIONAL { ?other wdt:P577 ?date } } GROUP BY ?otherImdb ?sl ORDER BY DESC(?sl) LIMIT 6`;
+          const simWdRes = await fetch(
+            `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(simSparql)}`,
+            {
+              headers: {
+                'User-Agent': 'Wizard-IPTV/1.0',
+                Accept: 'application/sparql-results+json',
+              },
+              signal: AbortSignal.timeout(3500),
+            },
+          ).catch(() => null);
+          if (simWdRes && simWdRes.ok) {
+            const simJson = (await simWdRes.json().catch(() => null)) as {
+              results?: {
+                bindings?: Array<{
+                  otherImdb?: { value?: string };
+                  titleHr?: { value?: string };
+                  titleEn?: { value?: string };
+                  yr?: { value?: string };
+                }>;
+              };
+            } | null;
+            const rows = simJson?.results?.bindings || [];
+            const enriched = await Promise.all(
+              rows.map(async (row) => {
+                const otherImdb = row.otherImdb?.value;
+                const displayTitle = row.titleHr?.value || row.titleEn?.value || '';
+                const lookupQuery = row.titleEn?.value || row.titleHr?.value || '';
+                if (!lookupQuery && !otherImdb) return null;
+                const suggest = lookupQuery
+                  ? await lookupImdbSuggestion(lookupQuery, 'vod')
+                  : null;
+                const finalTitle = displayTitle || suggest?.title;
+                if (!finalTitle) return null;
+                const resolvedId = otherImdb || suggest?.imdbId;
+                return {
+                  imdbId: resolvedId,
+                  title: finalTitle,
+                  year: row.yr?.value || suggest?.year,
+                  posterUrl: suggest?.posterUrl,
+                  imdbUrl: resolvedId ? `https://www.imdb.com/title/${resolvedId}/` : undefined,
+                } as ImdbRecommendedTitleResult;
+              }),
+            );
+            similarTitles = enriched.filter((x): x is ImdbRecommendedTitleResult => Boolean(x));
+          }
+        }
+
+        if (similarTitles.length < 3) {
+          const wikiKind = rawType === 'series' ? 'TV series' : 'film';
+          const moreRes = await fetch(
+            `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+              `morelike:${cleanedTitle} ${wikiKind}`,
+            )}&format=json&srlimit=8`,
+            {
+              headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+              signal: AbortSignal.timeout(3000),
+            },
+          ).catch(() => null);
+          if (moreRes && moreRes.ok) {
+            const moreJson = (await moreRes.json().catch(() => null)) as {
+              query?: { search?: Array<{ title?: string; snippet?: string }> };
+            } | null;
+            const existingNames = new Set(similarTitles.map((s) => s.title.toLowerCase()));
+            existingNames.add(title.toLowerCase());
+            const candidates = (moreJson?.query?.search || [])
+              .filter((item) => {
+                const t = item.title || '';
+                const sn = (item.snippet || '').toLowerCase();
+                if (!t || existingNames.has(t.toLowerCase())) return false;
+                if (/filmography|discography|list of|soundtrack|character/i.test(t)) return false;
+                return (
+                  /\((?:\d{4}\s+)?(?:film|tv series)\)/i.test(t) ||
+                  /\b(?:film|movie|animated|series)\b/.test(sn)
+                );
+              })
+              .slice(0, 6 - similarTitles.length);
+
+            const extra = await Promise.all(
+              candidates.map(async (c) => {
+                const cleanCandidate = (c.title || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+                const suggest = await lookupImdbSuggestion(
+                  cleanCandidate,
+                  rawType === 'series' ? 'series' : 'vod',
+                );
+                if (!suggest?.title) return null;
+                if (existingNames.has(suggest.title.toLowerCase())) return null;
+                return {
+                  imdbId: suggest.imdbId,
+                  title: suggest.title,
+                  year: suggest.year,
+                  posterUrl: suggest.posterUrl,
+                  imdbUrl: suggest.imdbId
+                    ? `https://www.imdb.com/title/${suggest.imdbId}/`
+                    : undefined,
+                } as ImdbRecommendedTitleResult;
+              }),
+            );
+            for (const item of extra) {
+              if (item && !existingNames.has(item.title.toLowerCase())) {
+                existingNames.add(item.title.toLowerCase());
+                similarTitles.push(item);
+              }
+            }
+          }
+        }
+      } catch {
+        // recommendations are optional
+      }
+
+      const cast = Array.from(castSet).slice(0, 8);
       const hasUsefulData = Boolean(imdbId || posterUrl || plot);
       const result: ImdbLookupResult | null = hasUsefulData
         ? {
@@ -1562,9 +2679,11 @@ async function startServer() {
             posterUrl,
             plot,
             shortPlot: makeShortPlot(plot),
-            cast,
+            cast: cast.length > 0 ? cast : undefined,
+            director,
             imdbUrl: imdbId ? `https://www.imdb.com/title/${imdbId}/` : undefined,
             sourceLabel: sourceLabel || 'IMDb',
+            similarTitles: similarTitles.length > 0 ? similarTitles.slice(0, 6) : undefined,
           }
         : null;
 
@@ -1579,7 +2698,240 @@ async function startServer() {
     }
   });
 
-  // Universal FFmpeg transcode endpoint (HEVC/H.265, MPEG-2, VP9, AV1, AC-3, E-AC-3, MP2, DTS, MKV, TS -> fMP4 H.264/AAC)
+  app.get('/api/iptv/imdb-actor', async (req, res) => {
+    const rawName = req.query.name;
+    if (typeof rawName !== 'string' || !rawName.trim()) {
+      res.status(400).json({ error: 'Nedostaje parametar name.' });
+      return;
+    }
+
+    const actorNameQuery = rawName.trim();
+    const cacheKey = actorNameQuery.toLowerCase();
+    const cached = actorCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({ profile: cached.data });
+      return;
+    }
+
+    try {
+      const personSuggest = await lookupImdbSuggestion(actorNameQuery, 'person');
+      const actorImdbId = personSuggest?.imdbId;
+      const resolvedName = personSuggest?.title || actorNameQuery;
+      let photoUrl = personSuggest?.posterUrl;
+      let birthDate: string | undefined;
+      let birthPlace: string | undefined;
+      let bio: string | undefined;
+      let sourceLabel = actorImdbId ? 'IMDb' : 'Wikipedia';
+      let filmography: ActorProfileResult['filmography'] = [];
+
+      let wikiUrls: Array<{ url: string; lang: string; label: string }> = [];
+
+      if (actorImdbId) {
+        const personSparql = `SELECT ?hrwiki ?shwiki ?bswiki ?enwiki (SAMPLE(?bDate) AS ?birthDate) (SAMPLE(?pLabel) AS ?placeLabel) WHERE { ?actor wdt:P345 "${actorImdbId}" . OPTIONAL { ?hrwiki schema:about ?actor ; schema:isPartOf <https://hr.wikipedia.org/> } OPTIONAL { ?shwiki schema:about ?actor ; schema:isPartOf <https://sh.wikipedia.org/> } OPTIONAL { ?bswiki schema:about ?actor ; schema:isPartOf <https://bs.wikipedia.org/> } OPTIONAL { ?enwiki schema:about ?actor ; schema:isPartOf <https://en.wikipedia.org/> } OPTIONAL { ?actor wdt:P569 ?bDate } OPTIONAL { ?actor wdt:P19 ?p . ?p rdfs:label ?pLabel . FILTER(LANG(?pLabel) IN ("hr","en")) } } GROUP BY ?hrwiki ?shwiki ?bswiki ?enwiki LIMIT 1`;
+        const filmSparql = `SELECT ?workImdb (SAMPLE(?tHr) AS ?titleHr) (SAMPLE(?tEn) AS ?titleEn) (YEAR(MIN(?date)) AS ?yr) ?sl WHERE { ?actor wdt:P345 "${actorImdbId}" . ?work wdt:P161 ?actor ; wdt:P345 ?workImdb ; wikibase:sitelinks ?sl . OPTIONAL { ?work rdfs:label ?tHr . FILTER(LANG(?tHr)="hr") } OPTIONAL { ?work rdfs:label ?tEn . FILTER(LANG(?tEn) IN ("en","mul")) } OPTIONAL { ?work wdt:P577 ?date } } GROUP BY ?workImdb ?sl ORDER BY DESC(?sl) LIMIT 8`;
+
+        const [wdPersonRes, wdFilmsRes] = await Promise.all([
+          fetch(
+            `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(personSparql)}`,
+            {
+              headers: {
+                'User-Agent': 'Wizard-IPTV/1.0',
+                Accept: 'application/sparql-results+json',
+              },
+              signal: AbortSignal.timeout(4500),
+            },
+          ).catch(() => null),
+          fetch(
+            `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(filmSparql)}`,
+            {
+              headers: {
+                'User-Agent': 'Wizard-IPTV/1.0',
+                Accept: 'application/sparql-results+json',
+              },
+              signal: AbortSignal.timeout(4500),
+            },
+          ).catch(() => null),
+        ]);
+
+        if (wdPersonRes && wdPersonRes.ok) {
+          const pJson = (await wdPersonRes.json().catch(() => null)) as {
+            results?: {
+              bindings?: Array<{
+                hrwiki?: { value?: string };
+                shwiki?: { value?: string };
+                bswiki?: { value?: string };
+                enwiki?: { value?: string };
+                birthDate?: { value?: string };
+                placeLabel?: { value?: string };
+              }>;
+            };
+          } | null;
+          const b = pJson?.results?.bindings?.[0];
+          if (b?.birthDate?.value) {
+            const iso = b.birthDate.value.slice(0, 10);
+            const parsedDate = new Date(iso);
+            birthDate = Number.isNaN(parsedDate.getTime())
+              ? iso.slice(0, 4)
+              : parsedDate.toLocaleDateString('hr-HR', {
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric',
+                });
+          }
+          if (b?.placeLabel?.value) {
+            birthPlace = b.placeLabel.value;
+          }
+          wikiUrls = [
+            { url: b?.hrwiki?.value || '', lang: 'hr', label: 'IMDb · Hrvatska biografija' },
+            { url: b?.bswiki?.value || '', lang: 'bs', label: 'IMDb · Regionalna biografija' },
+            { url: b?.shwiki?.value || '', lang: 'sh', label: 'IMDb · Regionalna biografija' },
+            { url: b?.enwiki?.value || '', lang: 'en', label: 'IMDb · Izvorna biografija' },
+          ].filter((x) => Boolean(x.url));
+        }
+
+        if (wdFilmsRes && wdFilmsRes.ok) {
+          const fJson = (await wdFilmsRes.json().catch(() => null)) as {
+            results?: {
+              bindings?: Array<{
+                workImdb?: { value?: string };
+                titleHr?: { value?: string };
+                titleEn?: { value?: string };
+                yr?: { value?: string };
+              }>;
+            };
+          } | null;
+          const fRows = fJson?.results?.bindings || [];
+          const resolvedFilms = await Promise.all(
+            fRows.map(
+              async (row): Promise<ActorProfileResult['filmography'][number] | null> => {
+                const workImdb = row.workImdb?.value;
+                const displayTitle = row.titleHr?.value || row.titleEn?.value || '';
+                const queryTitle = row.titleEn?.value || row.titleHr?.value || '';
+                const suggest = queryTitle ? await lookupImdbSuggestion(queryTitle, 'any') : null;
+                const finalTitle = displayTitle || suggest?.title;
+                if (!finalTitle) return null;
+                const finalImdbId = workImdb || suggest?.imdbId;
+                return {
+                  imdbId: finalImdbId,
+                  title: finalTitle,
+                  year: row.yr?.value || suggest?.year,
+                  posterUrl: suggest?.posterUrl,
+                  imdbUrl: finalImdbId ? `https://www.imdb.com/title/${finalImdbId}/` : undefined,
+                };
+              },
+            ),
+          );
+          filmography = resolvedFilms.filter(
+            (x): x is ActorProfileResult['filmography'][number] => Boolean(x),
+          );
+        }
+      }
+
+      for (const wiki of wikiUrls) {
+        try {
+          const parsed = new URL(wiki.url);
+          const pageTitle = parsed.pathname.replace(/^\/wiki\//, '');
+          if (!pageTitle) continue;
+          const sumRes = await fetch(
+            `https://${wiki.lang}.wikipedia.org/api/rest_v1/page/summary/${pageTitle}`,
+            {
+              headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+              signal: AbortSignal.timeout(3500),
+            },
+          ).catch(() => null);
+          if (sumRes && sumRes.ok) {
+            const sumJson = (await sumRes.json().catch(() => null)) as {
+              extract?: string;
+              thumbnail?: { source?: string };
+              originalimage?: { source?: string };
+            } | null;
+            if (sumJson?.extract) {
+              bio = makeBioExcerpt(sumJson.extract);
+              sourceLabel = wiki.label;
+              if (!photoUrl) {
+                photoUrl = sumJson.originalimage?.source || sumJson.thumbnail?.source;
+              }
+              break;
+            }
+          }
+        } catch {
+          // ignore bad wiki url
+        }
+      }
+
+      if (!bio) {
+        for (const lang of ['hr', 'en'] as const) {
+          const searchRes = await fetch(
+            `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+              resolvedName,
+            )}&format=json&srlimit=1`,
+            {
+              headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+              signal: AbortSignal.timeout(3500),
+            },
+          ).catch(() => null);
+          if (!searchRes || !searchRes.ok) continue;
+          const sJson = (await searchRes.json().catch(() => null)) as {
+            query?: { search?: Array<{ title?: string }> };
+          } | null;
+          const foundPage = sJson?.query?.search?.[0]?.title;
+          if (!foundPage) continue;
+          const sumRes = await fetch(
+            `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+              foundPage.replace(/\s+/g, '_'),
+            )}`,
+            {
+              headers: { 'User-Agent': 'Wizard-IPTV/1.0' },
+              signal: AbortSignal.timeout(3500),
+            },
+          ).catch(() => null);
+          if (sumRes && sumRes.ok) {
+            const sumJson = (await sumRes.json().catch(() => null)) as {
+              extract?: string;
+              thumbnail?: { source?: string };
+              originalimage?: { source?: string };
+            } | null;
+            if (sumJson?.extract) {
+              bio = makeBioExcerpt(sumJson.extract);
+              sourceLabel = lang === 'hr' ? 'Hrvatska biografija' : 'Izvorna biografija';
+              if (!photoUrl) {
+                photoUrl = sumJson.originalimage?.source || sumJson.thumbnail?.source;
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      const profile: ActorProfileResult = {
+        name: resolvedName,
+        imdbId: actorImdbId,
+        photoUrl,
+        birthDate,
+        birthPlace,
+        bio,
+        imdbUrl: actorImdbId ? `https://www.imdb.com/name/${actorImdbId}/` : undefined,
+        sourceLabel,
+        filmography,
+      };
+
+      actorCache.set(cacheKey, {
+        expiresAt: Date.now() + 1000 * 60 * 60 * 6,
+        data: profile,
+      });
+
+      res.json({ profile });
+    } catch {
+      res.json({
+        profile: {
+          name: actorNameQuery,
+          filmography: [],
+        } satisfies ActorProfileResult,
+      });
+    }
+  });
+
+  // Universal FFmpeg transcode endpoint (HEVC/H.265, MPEG-2, VP9, AV1, AC-3, E-AC-3, MP2, DTS, MKV, TS, RTSP, 4K -> fMP4)
   const activeTranscoders = new Set<ReturnType<typeof spawn>>();
   app.get('/api/iptv/transcode-stream', async (req, res) => {
     const rawUrl = req.query.url;
@@ -1588,19 +2940,27 @@ async function startServer() {
       return;
     }
 
+    const isRtsp = /^rtsps?:\/\//i.test(rawUrl.trim());
+    const allowHevcCopy = req.query.allowHevcCopy === '1';
+
     let finalUrl: string;
     try {
-      const meta = await safeFetchWithMeta(rawUrl, {
-        headers: { 'User-Agent': 'Lavf/60.16.100' },
-      });
-      meta.response.body?.cancel().catch(() => {});
-      if (!meta.response.ok) {
-        res.status(502).json({
-          error: `Izvorni poslužitelj vratio je HTTP ${meta.response.status}.`,
+      if (isRtsp) {
+        const safeRtsp = await assertSafeExternalUrl(rawUrl, true);
+        finalUrl = safeRtsp.toString();
+      } else {
+        const meta = await safeFetchWithMeta(rawUrl, {
+          headers: { 'User-Agent': 'Lavf/60.16.100' },
         });
-        return;
+        meta.response.body?.cancel().catch(() => {});
+        if (!meta.response.ok) {
+          res.status(502).json({
+            error: `Izvorni poslužitelj vratio je HTTP ${meta.response.status}.`,
+          });
+          return;
+        }
+        finalUrl = meta.finalUrl;
       }
-      finalUrl = meta.finalUrl;
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Provjera izvornog streama nije uspjela.',
@@ -1647,7 +3007,7 @@ async function startServer() {
 
     req.on('close', cleanupProcs);
 
-    // Quick ffprobe to check if video is already H.264 (so we can copy video and only transcode AC-3/MP2/DTS audio)
+    // Quick ffprobe to check if video is already H.264 (or HEVC when HW+ native HEVC copy is enabled)
     const videoCodec = await new Promise<string>((resolve) => {
       let out = '';
       let settled = false;
@@ -1673,9 +3033,8 @@ async function startServer() {
         'ffprobe',
         [
           '-protocol_whitelist',
-          'http,https,tcp,tls,crypto',
-          '-user_agent',
-          'Lavf/60.16.100',
+          'http,https,tcp,tls,crypto,rtsp,rtp,udp',
+          ...(isRtsp ? ['-rtsp_transport', 'tcp'] : ['-user_agent', 'Lavf/60.16.100']),
           '-v',
           'error',
           '-select_streams',
@@ -1708,15 +3067,15 @@ async function startServer() {
     const seekSec =
       Number.isFinite(rawSeek) && rawSeek > 0 && rawSeek <= 86400 ? Math.floor(rawSeek) : 0;
 
-    const copyVideo = videoCodec === 'h264';
+    const copyVideo =
+      videoCodec === 'h264' || (allowHevcCopy && (videoCodec === 'hevc' || videoCodec === 'h265'));
     const ffmpegArgs = [
       '-hide_banner',
       '-loglevel',
       'error',
       '-protocol_whitelist',
-      'http,https,tcp,tls,crypto',
-      '-user_agent',
-      'Lavf/60.16.100',
+      'http,https,tcp,tls,crypto,rtsp,rtp,udp',
+      ...(isRtsp ? ['-rtsp_transport', 'tcp'] : ['-user_agent', 'Lavf/60.16.100']),
       '-fflags',
       '+genpts+discardcorrupt',
       ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
@@ -1738,9 +3097,9 @@ async function startServer() {
             '-tune',
             'zerolatency',
             '-profile:v',
-            'main',
+            'high',
             '-level',
-            '4.0',
+            '5.2',
             '-pix_fmt',
             'yuv420p',
             '-g',
@@ -1820,6 +3179,559 @@ async function startServer() {
     });
   });
 
+  // Web Sučelje za unos M3U listi, Xtream i Stalker Portala putem MAC adrese i posebnog koda uređaja
+  interface WebImportItem {
+    id: string;
+    sourceType: 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
+    name: string;
+    url?: string;
+    username?: string;
+    password?: string;
+    macAddress?: string;
+    epgUrl?: string;
+    rawM3uContent?: string;
+    lockWithPin?: boolean;
+    createdAt: number;
+  }
+
+  interface WebImportSession {
+    code: string;
+    macAddress: string;
+    deviceKey: string;
+    secretToken: string;
+    createdAt: number;
+    expiresAt: number;
+    items: WebImportItem[];
+  }
+
+  const webImportSessionsByCode = new Map<string, WebImportSession>();
+  const webImportSessionsByMac = new Map<string, WebImportSession>();
+  const WEB_IMPORT_TTL_MS = 24 * 60 * 60 * 1000;
+
+  function normalizeMacAddress(raw: unknown): string {
+    const hex = String(raw || '')
+      .toUpperCase()
+      .replace(/[^0-9A-F]/g, '');
+    if (hex.length !== 12) return '';
+    return hex.match(/.{1,2}/g)?.join(':') || '';
+  }
+
+  function normalizeMacLookupKey(raw: unknown): string {
+    return String(raw || '')
+      .toUpperCase()
+      .replace(/[^0-9A-F]/g, '');
+  }
+
+  function normalizeDeviceKey(raw: unknown): string {
+    return String(raw || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 16);
+  }
+
+  function pruneWebImportSessions() {
+    const now = Date.now();
+    for (const [code, sess] of webImportSessionsByCode.entries()) {
+      if (sess.expiresAt <= now) {
+        webImportSessionsByCode.delete(code);
+        const macKey = normalizeMacLookupKey(sess.macAddress);
+        if (webImportSessionsByMac.get(macKey) === sess) {
+          webImportSessionsByMac.delete(macKey);
+        }
+      }
+    }
+    while (webImportSessionsByCode.size > 500) {
+      const oldestCode = webImportSessionsByCode.keys().next().value;
+      if (!oldestCode) break;
+      const oldSess = webImportSessionsByCode.get(oldestCode);
+      webImportSessionsByCode.delete(oldestCode);
+      if (oldSess) {
+        const macKey = normalizeMacLookupKey(oldSess.macAddress);
+        if (webImportSessionsByMac.get(macKey) === oldSess) {
+          webImportSessionsByMac.delete(macKey);
+        }
+      }
+    }
+  }
+
+  function generatePairingCode(length = 8): string {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = randomBytes(length);
+    let out = '';
+    for (let i = 0; i < length; i += 1) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    return out;
+  }
+
+  function generateRandomDeviceMac(): string {
+    const bytes = randomBytes(3);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0').toUpperCase());
+    return `00:1A:79:${hex.join(':')}`;
+  }
+
+  function verifySessionToken(expected: string, provided: string | undefined): boolean {
+    if (!provided || expected.length !== provided.length) return false;
+    try {
+      return timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveSessionByIdentifier(identifier: string): WebImportSession | undefined {
+    const clean = String(identifier || '').trim().toUpperCase();
+    const byCode = webImportSessionsByCode.get(clean);
+    if (byCode) return byCode;
+    const macKey = normalizeMacLookupKey(clean);
+    if (macKey.length === 12) {
+      return webImportSessionsByMac.get(macKey);
+    }
+    return undefined;
+  }
+
+  app.post('/api/web-import/session', (req, res) => {
+    pruneWebImportSessions();
+    const body = (req.body || {}) as { macAddress?: string; deviceKey?: string };
+    const providedMac = normalizeMacAddress(body.macAddress);
+    const providedKey = normalizeDeviceKey(body.deviceKey);
+
+    const macAddress = providedMac || generateRandomDeviceMac();
+    const deviceKey = providedKey.length >= 6 ? providedKey : generatePairingCode(8);
+    const macLookup = normalizeMacLookupKey(macAddress);
+    const now = Date.now();
+    const expiresAt = now + WEB_IMPORT_TTL_MS;
+
+    const existing = webImportSessionsByMac.get(macLookup);
+    if (existing && verifySessionToken(existing.deviceKey, deviceKey)) {
+      existing.expiresAt = expiresAt;
+      res.json({
+        code: existing.code,
+        macAddress: existing.macAddress,
+        deviceKey: existing.deviceKey,
+        secretToken: existing.secretToken,
+        expiresAt: existing.expiresAt,
+      });
+      return;
+    }
+
+    if (existing) {
+      webImportSessionsByCode.delete(existing.code);
+      webImportSessionsByMac.delete(macLookup);
+    }
+
+    let code = deviceKey.slice(0, 8);
+    if (webImportSessionsByCode.has(code)) {
+      code = generatePairingCode(8);
+    }
+    const secretToken = randomBytes(24).toString('hex');
+    const sess: WebImportSession = {
+      code,
+      macAddress,
+      deviceKey,
+      secretToken,
+      createdAt: now,
+      expiresAt,
+      items: [],
+    };
+    webImportSessionsByCode.set(code, sess);
+    webImportSessionsByMac.set(macLookup, sess);
+
+    res.json({
+      code,
+      macAddress,
+      deviceKey,
+      secretToken,
+      expiresAt,
+    });
+  });
+
+  app.get('/api/web-import/session/:code', (req, res) => {
+    pruneWebImportSessions();
+    const sess = resolveSessionByIdentifier(req.params.code);
+    if (!sess) {
+      res.status(404).json({ error: 'Sesija uređaja nije aktivna ili je istekla.' });
+      return;
+    }
+    const token = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'] : '';
+    if (!verifySessionToken(sess.secretToken, token)) {
+      res.status(403).json({ error: 'Nevažeći token uređaja.' });
+      return;
+    }
+    sess.expiresAt = Date.now() + WEB_IMPORT_TTL_MS;
+    res.json({
+      code: sess.code,
+      macAddress: sess.macAddress,
+      expiresAt: sess.expiresAt,
+      items: sess.items,
+    });
+  });
+
+  app.post('/api/web-import/session/:code/consume', (req, res) => {
+    pruneWebImportSessions();
+    const sess = resolveSessionByIdentifier(req.params.code);
+    if (!sess) {
+      res.status(404).json({ error: 'Sesija ne postoji.' });
+      return;
+    }
+    const token = typeof req.headers['x-session-token'] === 'string' ? req.headers['x-session-token'] : '';
+    if (!verifySessionToken(sess.secretToken, token)) {
+      res.status(403).json({ error: 'Nevažeći token uređaja.' });
+      return;
+    }
+    const { itemIds } = (req.body || {}) as { itemIds?: string[] };
+    if (Array.isArray(itemIds) && itemIds.length > 0) {
+      const idSet = new Set(itemIds.map(String));
+      sess.items = sess.items.filter((it) => !idSet.has(it.id));
+    } else {
+      sess.items = [];
+    }
+    res.json({ ok: true, remaining: sess.items.length });
+  });
+
+  app.post('/api/web-import/submit', (req, res) => {
+    pruneWebImportSessions();
+    const body = (req.body || {}) as {
+      macAddress?: string;
+      deviceKey?: string;
+      code?: string;
+      stalkerMacAddress?: string;
+      sourceType?: 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
+      name?: string;
+      url?: string;
+      username?: string;
+      password?: string;
+      epgUrl?: string;
+      rawM3uContent?: string;
+      lockWithPin?: boolean;
+    };
+
+    const targetMacNorm = normalizeMacLookupKey(body.macAddress);
+    const providedKey = normalizeDeviceKey(body.deviceKey || body.code);
+    const providedCode = String(body.code || '').trim().toUpperCase();
+
+    let sess: WebImportSession | undefined;
+    if (targetMacNorm.length === 12) {
+      sess = webImportSessionsByMac.get(targetMacNorm);
+      if (!sess) {
+        res.status(404).json({
+          error: 'Uređaj s tom MAC adresom nije pronađen. Otvorite Wizard IPTV na uređaju.',
+        });
+        return;
+      }
+      if (!verifySessionToken(sess.deviceKey, providedKey)) {
+        res.status(403).json({
+          error: 'Neispravan posebni ključ (kod) za navedenu MAC adresu uređaja.',
+        });
+        return;
+      }
+    } else if (providedCode) {
+      sess = webImportSessionsByCode.get(providedCode);
+      if (!sess) {
+        res.status(404).json({
+          error: 'Unesite valjanu MAC adresu uređaja i posebni ključ iz Wizard IPTV aplikacije.',
+        });
+        return;
+      }
+    } else {
+      res.status(400).json({
+        error: 'MAC adresa uređaja i posebni ključ (kod) su obavezni.',
+      });
+      return;
+    }
+
+    if (sess.items.length >= 20) {
+      res.status(429).json({ error: 'Red čekanja za ovaj uređaj je pun. Pričekajte uvoz u aplikaciji.' });
+      return;
+    }
+
+    const sourceType = body.sourceType;
+    if (!sourceType || !['m3u_url', 'm3u_file', 'xtream', 'stalker'].includes(sourceType)) {
+      res.status(400).json({ error: 'Odaberite ispravnu vrstu izvora (M3U, Xtream ili Stalker).' });
+      return;
+    }
+
+    const cleanName = String(body.name || '').trim().slice(0, 120);
+    const cleanUrl = String(body.url || '').trim().slice(0, 1500);
+    const cleanEpg = String(body.epgUrl || '').trim().slice(0, 1500);
+    const cleanUser = String(body.username || '').trim().slice(0, 120);
+    const cleanPass = String(body.password || '').trim().slice(0, 120);
+    const cleanStalkerMac =
+      normalizeMacAddress(body.stalkerMacAddress) || sess.macAddress;
+    const rawM3u = String(body.rawM3uContent || '').trim().slice(0, 400000);
+
+    if (sourceType === 'm3u_url') {
+      if (!/^https?:\/\/.+/i.test(cleanUrl)) {
+        res.status(400).json({ error: 'Unesite ispravan M3U URL (http:// ili https://).' });
+        return;
+      }
+    } else if (sourceType === 'm3u_file') {
+      if (!rawM3u || (!rawM3u.includes('#EXTM3U') && !rawM3u.includes('http'))) {
+        res.status(400).json({ error: 'Zalijepite važeći M3U sadržaj s #EXTM3U ili stream linkovima.' });
+        return;
+      }
+    } else if (sourceType === 'xtream') {
+      if (!/^https?:\/\/.+/i.test(cleanUrl) || !cleanUser || !cleanPass) {
+        res.status(400).json({ error: 'Xtream poslužitelj, korisničko ime i lozinka su obavezni.' });
+        return;
+      }
+    } else if (sourceType === 'stalker') {
+      if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(cleanStalkerMac)) {
+        res.status(400).json({ error: 'Unesite ispravan Stalker URL i MAC adresu (npr. 00:1A:79:XX:XX:XX).' });
+        return;
+      }
+    }
+
+    if (cleanEpg && !/^https?:\/\/.+/i.test(cleanEpg)) {
+      res.status(400).json({ error: 'EPG URL mora započinjati s http:// ili https://.' });
+      return;
+    }
+
+    const item: WebImportItem = {
+      id: `web_${Date.now()}_${randomBytes(3).toString('hex')}`,
+      sourceType,
+      name:
+        cleanName ||
+        (sourceType === 'stalker'
+          ? 'Stalker Portal (Web)'
+          : sourceType === 'xtream'
+            ? 'Xtream Codes (Web)'
+            : 'M3U Lista (Web)'),
+      url: cleanUrl || undefined,
+      username: cleanUser || undefined,
+      password: cleanPass || undefined,
+      macAddress: sourceType === 'stalker' ? cleanStalkerMac : undefined,
+      epgUrl: cleanEpg || undefined,
+      rawM3uContent: rawM3u || undefined,
+      lockWithPin: Boolean(body.lockWithPin),
+      createdAt: Date.now(),
+    };
+
+    sess.items.push(item);
+    res.json({
+      ok: true,
+      itemId: item.id,
+      message: `Poslano u Wizard IPTV (${sess.macAddress})! Lista se učitava na uređaju.`,
+    });
+  });
+
+  app.get(['/web-unos', '/web-unos/:code'], (req, res) => {
+    const rawMac = String(req.query.mac || '').trim();
+    const prefilledMac = normalizeMacAddress(rawMac);
+    const prefilledKey = normalizeDeviceKey(
+      req.query.key || req.params.code || req.query.code || '',
+    );
+    const escAttr = (val: string) =>
+      val.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(`<!doctype html>
+<html lang="hr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wizard IPTV — Web unos lista i Stalker portala</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #070B12; color: #F1F5F9; padding: 16px; }
+    .wrap { max-width: 580px; margin: 0 auto; background: #121824; border: 1px solid #1E293B; border-radius: 16px; padding: 20px; }
+    h1 { margin: 0 0 6px; font-size: 19px; font-weight: 700; }
+    p.sub { margin: 0 0 18px; font-size: 13px; color: #94A3B8; line-height: 1.45; }
+    .pair-grid { display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 16px; background: #0B0F17; border: 1px solid #1E293B; border-radius: 12px; padding: 14px; }
+    @media (min-width: 520px) { .pair-grid { grid-template-columns: 1.2fr 1fr; } }
+    .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; background: #0B0F17; border: 1px solid #1E293B; padding: 4px; border-radius: 10px; margin-bottom: 16px; }
+    .tab { border: 0; background: transparent; color: #94A3B8; padding: 10px 6px; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer; min-height: 40px; }
+    .tab.active { background: #2563EB; color: #fff; }
+    .field { margin-bottom: 13px; }
+    .pair-grid .field { margin-bottom: 0; }
+    label { display: block; font-size: 12px; font-weight: 600; color: #CBD5E1; margin-bottom: 5px; }
+    input, textarea { width: 100%; background: #0B0F17; border: 1px solid #1E293B; color: #F8FAFC; border-radius: 9px; padding: 11px 12px; font-size: 14px; outline: none; min-height: 44px; }
+    input:focus, textarea:focus { border-color: #3B82F6; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .code-input { letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; text-align: center; font-size: 15px; }
+    .check { display: flex; align-items: center; gap: 9px; font-size: 13px; color: #CBD5E1; margin: 14px 0 18px; cursor: pointer; }
+    .check input { width: 18px; height: 18px; min-height: 18px; }
+    button.submit { width: 100%; background: #2563EB; color: #fff; border: 0; border-radius: 10px; padding: 13px; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 46px; }
+    button.submit:hover { background: #3B82F6; }
+    button.submit:disabled { opacity: 0.6; cursor: wait; }
+    .msg { margin-top: 14px; padding: 10px 12px; border-radius: 9px; font-size: 13px; display: none; }
+    .msg.ok { display: block; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); color: #6EE7B7; }
+    .msg.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #FCA5A5; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Wizard IPTV — Web unos lista</h1>
+    <p class="sub">Unesite MAC adresu uređaja i posebni ključ iz Wizard IPTV aplikacije kako biste s mobitela ili računala poslali M3U listu, Xtream Codes ili Stalker portal.</p>
+
+    <form id="webImportForm">
+      <div class="pair-grid">
+        <div class="field">
+          <label for="deviceMac">MAC adresa uređaja</label>
+          <input id="deviceMac" class="mono code-input" required maxlength="17" placeholder="00:1A:79:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+        </div>
+        <div class="field">
+          <label for="deviceKey">Posebni ključ (kod)</label>
+          <input id="deviceKey" class="mono code-input" required maxlength="16" placeholder="Npr. A7K9P2M4" value="${escAttr(prefilledKey)}" />
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-type="m3u_url">M3U URL</button>
+        <button type="button" class="tab" data-type="m3u_file">M3U Tekst</button>
+        <button type="button" class="tab" data-type="xtream">Xtream</button>
+        <button type="button" class="tab" data-type="stalker">Stalker</button>
+      </div>
+
+      <div class="field">
+        <label for="srcName">Naziv liste / portala</label>
+        <input id="srcName" placeholder="Npr. Glavna Lista ili MAG Portal" />
+      </div>
+
+      <div id="secM3uUrl">
+        <div class="field">
+          <label for="m3uUrl">M3U / M3U8 URL adresa</label>
+          <input id="m3uUrl" type="url" class="mono" placeholder="https://portal.hr/get.php?username=xxx&password=xxx&type=m3u_plus" />
+        </div>
+        <div class="field">
+          <label for="m3uEpg">EPG XMLTV URL (opcionalno)</label>
+          <input id="m3uEpg" type="url" class="mono" placeholder="Automatski xml_plus ako ostavite prazno" />
+        </div>
+      </div>
+
+      <div id="secM3uRaw" class="hidden">
+        <div class="field">
+          <label for="m3uRaw">Zalijepite M3U sadržaj (#EXTM3U)</label>
+          <textarea id="m3uRaw" rows="5" class="mono" placeholder="#EXTM3U&#10;#EXTINF:-1,HRT 1&#10;https://..."></textarea>
+        </div>
+      </div>
+
+      <div id="secXtream" class="hidden">
+        <div class="field">
+          <label for="xtServer">Xtream poslužitelj (URL)</label>
+          <input id="xtServer" type="url" class="mono" placeholder="http://portal.hr:8080" />
+        </div>
+        <div class="field">
+          <label for="xtUser">Korisničko ime</label>
+          <input id="xtUser" class="mono" placeholder="korisnik" />
+        </div>
+        <div class="field">
+          <label for="xtPass">Lozinka</label>
+          <input id="xtPass" type="password" class="mono" placeholder="••••••••" />
+        </div>
+      </div>
+
+      <div id="secStalker" class="hidden">
+        <div class="field">
+          <label for="stPortal">Stalker / Ministra Portal URL</label>
+          <input id="stPortal" type="url" class="mono" placeholder="http://portal.hr/stalker_portal/c/portal.php" />
+        </div>
+        <div class="field">
+          <label for="stMac">Stalker MAC adresa (ostavite prazno za MAC uređaja)</label>
+          <input id="stMac" class="mono" placeholder="00:1A:79:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+        </div>
+      </div>
+
+      <label class="check">
+        <input id="lockWithPin" type="checkbox" />
+        <span>Zaključaj ovu listu PIN-om nakon uvoza (ako je PIN postavljen)</span>
+      </label>
+
+      <button id="submitBtn" type="submit" class="submit">Pošalji u Wizard IPTV</button>
+      <div id="statusBox" class="msg"></div>
+    </form>
+  </div>
+
+  <script>
+    (function () {
+      var mode = 'm3u_url';
+      var tabs = document.querySelectorAll('.tab');
+      var secM3uUrl = document.getElementById('secM3uUrl');
+      var secM3uRaw = document.getElementById('secM3uRaw');
+      var secXtream = document.getElementById('secXtream');
+      var secStalker = document.getElementById('secStalker');
+      var statusBox = document.getElementById('statusBox');
+      var submitBtn = document.getElementById('submitBtn');
+
+      function switchMode(next) {
+        mode = next;
+        tabs.forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-type') === next);
+        });
+        secM3uUrl.classList.toggle('hidden', next !== 'm3u_url');
+        secM3uRaw.classList.toggle('hidden', next !== 'm3u_file');
+        secXtream.classList.toggle('hidden', next !== 'xtream');
+        secStalker.classList.toggle('hidden', next !== 'stalker');
+        statusBox.className = 'msg';
+        statusBox.textContent = '';
+      }
+
+      tabs.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchMode(btn.getAttribute('data-type'));
+        });
+      });
+
+      document.getElementById('webImportForm').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        statusBox.className = 'msg';
+        statusBox.textContent = '';
+        submitBtn.disabled = true;
+
+        var macVal = document.getElementById('deviceMac').value.trim().toUpperCase();
+        var keyVal = document.getElementById('deviceKey').value.trim().toUpperCase();
+
+        var payload = {
+          macAddress: macVal,
+          deviceKey: keyVal,
+          sourceType: mode,
+          name: document.getElementById('srcName').value.trim(),
+          lockWithPin: document.getElementById('lockWithPin').checked
+        };
+
+        if (mode === 'm3u_url') {
+          payload.url = document.getElementById('m3uUrl').value.trim();
+          payload.epgUrl = document.getElementById('m3uEpg').value.trim();
+        } else if (mode === 'm3u_file') {
+          payload.rawM3uContent = document.getElementById('m3uRaw').value;
+        } else if (mode === 'xtream') {
+          payload.url = document.getElementById('xtServer').value.trim();
+          payload.username = document.getElementById('xtUser').value.trim();
+          payload.password = document.getElementById('xtPass').value.trim();
+        } else if (mode === 'stalker') {
+          payload.url = document.getElementById('stPortal').value.trim();
+          payload.stalkerMacAddress = (document.getElementById('stMac').value.trim() || macVal).toUpperCase();
+        }
+
+        try {
+          var res = await fetch('/api/web-import/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          var data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Slanje nije uspjelo.');
+          statusBox.className = 'msg ok';
+          statusBox.textContent = data.message || 'Uspješno poslano!';
+          document.getElementById('srcName').value = '';
+          document.getElementById('m3uUrl').value = '';
+          document.getElementById('m3uEpg').value = '';
+          document.getElementById('m3uRaw').value = '';
+        } catch (err) {
+          statusBox.className = 'msg err';
+          statusBox.textContent = err && err.message ? err.message : 'Greška pri slanju.';
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`);
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -1827,15 +3739,73 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`const noop = () => {};
+const sheetsMap = new Map();
+export class ErrorOverlay extends HTMLElement {}
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined') return;
+  var safeId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+  var style = sheetsMap.get(id) || document.querySelector('style[data-vite-dev-id="' + safeId + '"]');
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (typeof document === 'undefined') return;
+  var safeId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(id) : String(id).replace(/"/g, '\\"');
+  var style = sheetsMap.get(id) || document.querySelector('style[data-vite-dev-id="' + safeId + '"]');
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    decline: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+`);
+    });
+
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`StreamVault IPTV server running on http://0.0.0.0:${PORT}`);
+    console.log(`Wizard IPTV server running on http://0.0.0.0:${PORT}`);
   });
 }
 

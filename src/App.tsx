@@ -16,9 +16,9 @@ import { RefreshCw } from 'lucide-react';
 import { CloudVaultView } from './components/CloudVaultView';
 import { EpgGuideView } from './components/EpgGuideView';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FlutterProjectView } from './components/FlutterProjectView';
 import { LiveTvView } from './components/LiveTvView';
 import { SourcesSettingsView } from './components/SourcesSettingsView';
+import earthSpaceBackdrop from './assets/images/earth_space_backdrop_1795681996088.jpg';
 import {
   auth,
   db,
@@ -33,17 +33,46 @@ import type {
   BackupBundle,
   Channel,
   CloudBackupRecord,
+  DeviceIdentity,
   EpgProgram,
+  EpgSource,
+  PlaylistPinConfig,
   PlaylistSource,
+  UiThemeId,
   UserSettings,
   VaultKeyEntry,
 } from './types/iptv';
-import { decryptTextAesGcm, encryptTextAesGcm } from './utils/crypto';
+import {
+  decryptTextAesGcm,
+  encryptTextAesGcm,
+  hashPlaylistPin,
+  verifyPlaylistPin,
+} from './utils/crypto';
 import {
   getPublicTestPlaylistAndEpg,
+  isAdultContent,
   parseM3uClient,
   parseXmltvClient,
 } from './utils/m3uParser';
+
+async function readJsonSafe<T>(res: Response, fallbackError: string): Promise<T> {
+  const text = await res.text();
+  const trimmed = text.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    if (!res.ok) throw new Error(`${fallbackError} (HTTP ${res.status})`);
+    return {} as T;
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const looksHtml = trimmed.startsWith('<');
+    throw new Error(
+      looksHtml
+        ? `${fallbackError} (HTTP ${res.status} — poslužitelj je vratio HTML stranicu umjesto JSON-a)`
+        : `${fallbackError} (HTTP ${res.status})`,
+    );
+  }
+}
 
 const STORAGE_KEYS = {
   sources: 'sv_iptv_sources_v1',
@@ -51,18 +80,142 @@ const STORAGE_KEYS = {
   favorites: 'sv_iptv_favorites_v1',
   settings: 'sv_iptv_settings_v1',
   epg: 'sv_iptv_epg_v1',
+  epgSources: 'sv_iptv_epg_sources_v1',
   vault: 'sv_iptv_vault_v1',
   pinCheck: 'sv_iptv_pin_check_v1',
+  playlistPin: 'sv_iptv_playlist_pin_v1',
+  selectedSource: 'sv_iptv_selected_source_v1',
+  deviceIdentity: 'wizard_device_identity_v1',
 };
+
+export interface WebImportSessionInfo {
+  code: string;
+  secretToken: string;
+  expiresAt: number;
+  macAddress?: string;
+  deviceKey?: string;
+}
+
+interface WebImportQueuedItem {
+  id: string;
+  sourceType: 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
+  name: string;
+  url?: string;
+  username?: string;
+  password?: string;
+  macAddress?: string;
+  epgUrl?: string;
+  rawM3uContent?: string;
+  lockWithPin?: boolean;
+}
+
+interface PortalAccountInfo {
+  expDateIso?: string;
+  maxConnections?: number;
+  activeConnections?: number;
+  accountStatus?: string;
+}
+
+interface RefreshSingleResult {
+  channels: Channel[];
+  detectedEpgUrl?: string;
+  accountInfo?: PortalAccountInfo;
+}
+
+const THEME_CYCLE_ORDER: UiThemeId[] = [
+  'dark_studio',
+  'oled_cinema',
+  'emerald_tv',
+];
+
+const THEME_META_COLORS: Record<UiThemeId, string> = {
+  dark_studio: '#070B12',
+  oled_cinema: '#000000',
+  emerald_tv: '#050F0C',
+};
+
+function sanitizeUiTheme(raw: unknown): UiThemeId {
+  if (raw === 'oled_cinema' || raw === 'emerald_tv' || raw === 'dark_studio') {
+    return raw;
+  }
+  return 'dark_studio';
+}
 
 const DEFAULT_SETTINGS: UserSettings = {
   autoRefreshOnStart: true,
   preferredFormat: 'auto',
   playerEngine: 'media3_exoplayer',
+  decoderMode: 'auto',
+  prefer4k: true,
+  uiTheme: 'dark_studio',
+  tvRemoteMode: true,
+  hideAdultContent: false,
   defaultEpgUrl: '',
   activeDeviceName: 'Glavni TV Box',
   useStreamProxy: false,
 };
+
+function randomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return bytes;
+}
+
+function generateDeviceMac(): string {
+  const bytes = randomBytes(3);
+  const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0').toUpperCase());
+  return `00:1A:79:${hex.join(':')}`;
+}
+
+function generateDeviceKey(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+function loadOrCreateDeviceIdentity(): DeviceIdentity {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.deviceIdentity);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DeviceIdentity>;
+      if (
+        parsed.macAddress &&
+        /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(parsed.macAddress) &&
+        parsed.deviceKey &&
+        /^[A-Z0-9]{6,16}$/i.test(parsed.deviceKey)
+      ) {
+        return {
+          macAddress: parsed.macAddress.toUpperCase(),
+          deviceKey: parsed.deviceKey.toUpperCase(),
+          createdIso: parsed.createdIso || new Date().toISOString(),
+        };
+      }
+    }
+  } catch {
+    // fallback to generating fresh identity
+  }
+  const fresh: DeviceIdentity = {
+    macAddress: generateDeviceMac(),
+    deviceKey: generateDeviceKey(),
+    createdIso: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(STORAGE_KEYS.deviceIdentity, JSON.stringify(fresh));
+  } catch {
+    // ignore storage quota errors
+  }
+  return fresh;
+}
 
 function readLocalJson<T>(key: string, fallback: T): T {
   try {
@@ -73,7 +226,73 @@ function readLocalJson<T>(key: string, fallback: T): T {
   }
 }
 
-function StreamVaultApp() {
+function writeLocalJsonSafe(key: string, value: unknown, maxChars = 1_800_000): void {
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > maxChars) {
+      return;
+    }
+    localStorage.setItem(key, serialized);
+  } catch {
+    // Ignore storage quota errors so large playlists never crash the app
+  }
+}
+
+function compactChannelsForStorage(list: Channel[]): Channel[] {
+  const MAX_STORED_CHANNELS = 1200;
+  return list.slice(0, MAX_STORED_CHANNELS).map((ch) => ({
+    id: ch.id,
+    sourceId: ch.sourceId,
+    name: ch.name,
+    url: ch.url,
+    logo: ch.logo,
+    group: ch.group,
+    contentType: ch.contentType,
+    tvgId: ch.tvgId,
+    tvgName: ch.tvgName,
+    catchupDays: ch.catchupDays,
+    format: ch.format,
+    year: ch.year,
+    rating: ch.rating,
+    genre: ch.genre,
+    seriesMeta: ch.seriesMeta,
+  }));
+}
+
+function compactEpgForStorage(list: EpgProgram[]): EpgProgram[] {
+  const now = Date.now();
+  const cutoff = now - 60 * 60 * 1000;
+  const fresh = list.filter((p) => p.stopMs >= cutoff);
+  // Prioritize currently airing & soonest upcoming programs across all EPG sources
+  fresh.sort((a, b) => a.startMs - b.startMs);
+  return fresh.slice(0, 1500);
+}
+
+function buildInitialEpgSources(
+  savedEpgSources: EpgSource[],
+  savedPlaylists: PlaylistSource[],
+  defaultEpgUrl: string,
+): EpgSource[] {
+  if (savedEpgSources.length > 0) return savedEpgSources;
+  const firstWithEpg = savedPlaylists.find((s) => Boolean(s.epgUrl));
+  const initialUrl = firstWithEpg?.epgUrl || defaultEpgUrl;
+  if (!initialUrl) return [];
+  return [
+    {
+      id: firstWithEpg ? `epg_primary_${firstWithEpg.id}` : 'epg_primary_default',
+      name: firstWithEpg ? `Primarni EPG (${firstWithEpg.name})` : 'Primarni EPG (xml_plus)',
+      url: initialUrl,
+      kind: 'playlist_primary',
+      isPrimary: true,
+      enabled: true,
+      programCount: 0,
+      playlistSourceId: firstWithEpg?.id,
+    },
+  ];
+}
+
+function WizardIptvApp() {
+  const [deviceIdentity] = useState<DeviceIdentity>(() => loadOrCreateDeviceIdentity());
   const [activeTab, setActiveTab] = useState<AppTab>('live');
   const [sources, setSources] = useState<PlaylistSource[]>(() =>
     readLocalJson(STORAGE_KEYS.sources, []),
@@ -84,14 +303,43 @@ function StreamVaultApp() {
   const [favorites, setFavorites] = useState<string[]>(() =>
     readLocalJson(STORAGE_KEYS.favorites, []),
   );
-  const [settings, setSettings] = useState<UserSettings>(() => ({
-    ...DEFAULT_SETTINGS,
-    ...readLocalJson<Partial<UserSettings>>(STORAGE_KEYS.settings, {}),
-  }));
-  const [epgPrograms, setEpgPrograms] = useState<EpgProgram[]>(() =>
-    readLocalJson(STORAGE_KEYS.epg, []),
+  const [settings, setSettings] = useState<UserSettings>(() => {
+    const stored = readLocalJson<Partial<UserSettings>>(STORAGE_KEYS.settings, {});
+    return {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      uiTheme: sanitizeUiTheme(stored.uiTheme),
+    };
+  });
+  const [epgSources, setEpgSources] = useState<EpgSource[]>(() =>
+    buildInitialEpgSources(
+      readLocalJson<EpgSource[]>(STORAGE_KEYS.epgSources, []),
+      readLocalJson<PlaylistSource[]>(STORAGE_KEYS.sources, []),
+      readLocalJson<Partial<UserSettings>>(STORAGE_KEYS.settings, {}).defaultEpgUrl || '',
+    ),
   );
+  const [epgPrograms, setEpgPrograms] = useState<EpgProgram[]>(() => {
+    const rawPrograms = readLocalJson<EpgProgram[]>(STORAGE_KEYS.epg, []);
+    const initialSources = buildInitialEpgSources(
+      readLocalJson<EpgSource[]>(STORAGE_KEYS.epgSources, []),
+      readLocalJson<PlaylistSource[]>(STORAGE_KEYS.sources, []),
+      readLocalJson<Partial<UserSettings>>(STORAGE_KEYS.settings, {}).defaultEpgUrl || '',
+    );
+    const primary = initialSources.find((s) => s.isPrimary) || initialSources[0];
+    if (!primary) return rawPrograms;
+    return rawPrograms.map((p) =>
+      p.epgSourceId
+        ? p
+        : { ...p, epgSourceId: primary.id, epgSourceName: primary.name },
+    );
+  });
   const [activeChannel, setActiveChannel] = useState<Channel | null>(null);
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(() => {
+    const saved = readLocalJson<string>(STORAGE_KEYS.selectedSource, '');
+    if (saved) return saved;
+    const initialSources = readLocalJson<PlaylistSource[]>(STORAGE_KEYS.sources, []);
+    return initialSources[0]?.id || 'all';
+  });
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isLoadingEpg, setIsLoadingEpg] = useState(false);
@@ -113,87 +361,458 @@ function StreamVaultApp() {
   const [unlockedPin, setUnlockedPin] = useState<string | null>(null);
   const [activeDecryptionKey, setActiveDecryptionKey] = useState<string>('');
 
+  // Playlist PIN lock & Web Import state
+  const [playlistPinConfig, setPlaylistPinConfig] = useState<PlaylistPinConfig | null>(() =>
+    readLocalJson<PlaylistPinConfig | null>(STORAGE_KEYS.playlistPin, null),
+  );
+  const [unlockedSourceIds, setUnlockedSourceIds] = useState<string[]>([]);
+  const [webImportSession, setWebImportSession] = useState<WebImportSessionInfo | null>(null);
+  const [webImportNotice, setWebImportNotice] = useState<string | null>(null);
+
   const sourcesRef = useRef(sources);
   sourcesRef.current = sources;
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const epgSourcesRef = useRef(epgSources);
+  epgSourcesRef.current = epgSources;
+  const selectedSourceIdRef = useRef(selectedSourceId);
+  selectedSourceIdRef.current = selectedSourceId;
+  const unlockedSourceIdsRef = useRef(unlockedSourceIds);
+  unlockedSourceIdsRef.current = unlockedSourceIds;
+  const playlistPinConfigRef = useRef(playlistPinConfig);
+  playlistPinConfigRef.current = playlistPinConfig;
+  const isRefreshingRef = useRef(false);
+  const inFlightEpgIdsRef = useRef<Set<string>>(new Set());
+  const lastEpgFetchBySourceRef = useRef<Map<string, number>>(new Map());
+  const hasAutoRefreshedOnStartRef = useRef(false);
+  const hasHydratedEpgOnStartRef = useRef(false);
+  const loadedSourceIdsRef = useRef<Set<string>>(new Set());
 
-  // Persist locally (mirrors SharedPreferences)
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.sources, JSON.stringify(sources));
+    writeLocalJsonSafe(STORAGE_KEYS.selectedSource, selectedSourceId, 2_000);
+  }, [selectedSourceId]);
+
+  useEffect(() => {
+    const safeTheme = sanitizeUiTheme(settings.uiTheme);
+    const root = document.documentElement;
+    root.dataset.theme = safeTheme;
+    root.classList.add('dark');
+    root.classList.toggle('tv-remote-mode', Boolean(settings.tvRemoteMode));
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', THEME_META_COLORS[safeTheme] || '#070B12');
+    }
+  }, [settings.tvRemoteMode, settings.uiTheme]);
+
+  useEffect(() => {
+    if (sources.length === 0) {
+      if (selectedSourceId !== 'all') setSelectedSourceId('all');
+      return;
+    }
+    if (selectedSourceId !== 'all' && !sources.some((s) => s.id === selectedSourceId)) {
+      setSelectedSourceId(sources[0].id);
+    }
+  }, [selectedSourceId, sources]);
+
+  // Persist locally with quota safety & debounce to keep UI responsive
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const compactSources = sources.map((s) =>
+        s.rawM3uContent && s.rawM3uContent.length > 150_000
+          ? { ...s, rawM3uContent: s.rawM3uContent.slice(0, 150_000) }
+          : s,
+      );
+      writeLocalJsonSafe(STORAGE_KEYS.sources, compactSources, 1_200_000);
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [sources]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.channels, JSON.stringify(channels));
+    const timer = window.setTimeout(() => {
+      writeLocalJsonSafe(STORAGE_KEYS.channels, compactChannelsForStorage(channels), 1_500_000);
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [channels]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify(favorites));
+    writeLocalJsonSafe(STORAGE_KEYS.favorites, favorites, 200_000);
   }, [favorites]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+    writeLocalJsonSafe(STORAGE_KEYS.settings, settings, 100_000);
   }, [settings]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.epg, JSON.stringify(epgPrograms.slice(0, 1500)));
+    const timer = window.setTimeout(() => {
+      writeLocalJsonSafe(STORAGE_KEYS.epg, compactEpgForStorage(epgPrograms), 600_000);
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [epgPrograms]);
 
   useEffect(() => {
-    localStorage.setItem(
+    writeLocalJsonSafe(STORAGE_KEYS.epgSources, epgSources, 200_000);
+  }, [epgSources]);
+
+  useEffect(() => {
+    writeLocalJsonSafe(
       STORAGE_KEYS.vault,
-      JSON.stringify(
-        vaultEntries.map(({ secretValue: _stripped, ...persisted }) => persisted),
-      ),
+      vaultEntries.map(({ secretValue: _stripped, ...persisted }) => persisted),
+      400_000,
     );
   }, [vaultEntries]);
 
-  // Select first channel if none active
   useEffect(() => {
-    if (!activeChannel && channels.length > 0) {
-      setActiveChannel(channels[0]);
+    if (playlistPinConfig) {
+      writeLocalJsonSafe(STORAGE_KEYS.playlistPin, playlistPinConfig, 10_000);
+    } else {
+      try {
+        localStorage.removeItem(STORAGE_KEYS.playlistPin);
+      } catch {
+        // ignore storage errors
+      }
     }
-  }, [activeChannel, channels]);
+  }, [playlistPinConfig]);
 
-  // Fetch EPG XMLTV via backend SSRF-safe proxy
-  const fetchEpgFromUrl = useCallback(async (url: string) => {
-    setIsLoadingEpg(true);
-    try {
-      const res = await fetch('/api/iptv/fetch-epg', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
+  // Select first unlocked & allowed channel matching selected source
+  useEffect(() => {
+    if (channels.length === 0) return;
+    const isHiddenAdult = (c: Channel) => {
+      if (!settings.hideAdultContent) return false;
+      const src = sources.find((s) => s.id === c.sourceId);
+      if (src && isAdultContent(src.name, '', src.url)) return true;
+      return isAdultContent(c.name, c.group, c.url);
+    };
+    const isLocked = (sid: string) => {
+      const s = sources.find((src) => src.id === sid);
+      return Boolean(s?.isLocked && !unlockedSourceIds.includes(sid));
+    };
+
+    if (activeChannel && (isLocked(activeChannel.sourceId) || isHiddenAdult(activeChannel))) {
+      setActiveChannel(null);
+      return;
+    }
+
+    if (selectedSourceId === 'all') {
+      if (!activeChannel) {
+        const firstAllowed = channels.find(
+          (c) => !isLocked(c.sourceId) && !isHiddenAdult(c),
+        );
+        if (firstAllowed) setActiveChannel(firstAllowed);
+      }
+      return;
+    }
+    if (isLocked(selectedSourceId)) {
+      if (activeChannel) setActiveChannel(null);
+      return;
+    }
+    const matching = channels.filter(
+      (c) => c.sourceId === selectedSourceId && !isHiddenAdult(c),
+    );
+    if (matching.length > 0 && (!activeChannel || activeChannel.sourceId !== selectedSourceId)) {
+      setActiveChannel(matching[0]);
+    }
+  }, [activeChannel, channels, selectedSourceId, settings.hideAdultContent, sources, unlockedSourceIds]);
+
+  const upsertProgramsForEpgSource = useCallback(
+    (epgSourceId: string, incoming: EpgProgram[]) => {
+      const cutoff = Date.now() - 4 * 60 * 60 * 1000;
+      const freshIncoming = incoming.filter((p) => p.stopMs >= cutoff).slice(0, 18000);
+      setEpgPrograms((prev) => {
+        const others = prev.filter(
+          (p) => (p.epgSourceId || 'default') !== epgSourceId && p.stopMs >= cutoff,
+        );
+        const combined = [...others, ...freshIncoming];
+        return combined.slice(0, 36000);
       });
-      const data = (await res.json()) as { programs?: EpgProgram[]; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Dohvaćanje XMLTV EPG-a nije uspjelo.');
-      setEpgPrograms(data.programs || []);
-      setSettings((prev) => ({ ...prev, defaultEpgUrl: url }));
-    } finally {
-      setIsLoadingEpg(false);
+    },
+    [],
+  );
+
+  const buildEpgChannelHints = useCallback((extraChannels?: Channel[]): string[] => {
+    const hints = new Set<string>();
+    const pool = extraChannels && extraChannels.length > 0
+      ? [...extraChannels, ...channelsRef.current]
+      : channelsRef.current;
+    for (const ch of pool) {
+      if (ch.contentType === 'vod' || ch.contentType === 'series') continue;
+      if (ch.tvgId) hints.add(ch.tvgId);
+      if (ch.tvgName) hints.add(ch.tvgName);
+      if (ch.name) hints.add(ch.name);
+      if (hints.size >= 3500) break;
+    }
+    return Array.from(hints);
+  }, []);
+
+  // Fetch XMLTV EPG for a specific EpgSource without overwriting other EPG sources
+  const fetchEpgForSource = useCallback(
+    async (source: EpgSource, force = true, hintChannels?: Channel[]) => {
+      const cleanUrl = (source.url || '').trim();
+      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return;
+      const now = Date.now();
+      if (inFlightEpgIdsRef.current.has(source.id)) return;
+      const lastAt = lastEpgFetchBySourceRef.current.get(source.id) || 0;
+      if (!force && now - lastAt < 10 * 60 * 1000) {
+        return;
+      }
+
+      inFlightEpgIdsRef.current.add(source.id);
+      setIsLoadingEpg(true);
+      try {
+        const channelHints = buildEpgChannelHints(hintChannels);
+        const res = await fetch('/api/iptv/fetch-epg', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: cleanUrl, channelHints }),
+        });
+        const data = (await res.json()) as { programs?: EpgProgram[]; error?: string };
+        if (!res.ok) throw new Error(data.error || 'Dohvaćanje XMLTV EPG-a nije uspjelo.');
+
+        const tagged: EpgProgram[] = (data.programs || []).map((p, idx) => ({
+          ...p,
+          id: `${source.id}_${idx}_${p.startMs}`,
+          epgSourceId: source.id,
+          epgSourceName: source.name,
+        }));
+        upsertProgramsForEpgSource(source.id, tagged);
+        lastEpgFetchBySourceRef.current.set(source.id, Date.now());
+
+        setEpgSources((prev) =>
+          prev.map((item) =>
+            item.id === source.id
+              ? {
+                  ...item,
+                  programCount: tagged.length,
+                  lastFetchedIso: new Date().toISOString(),
+                  errorMsg: undefined,
+                }
+              : item,
+          ),
+        );
+        if (source.isPrimary) {
+          setSettings((prev) =>
+            prev.defaultEpgUrl === cleanUrl ? prev : { ...prev, defaultEpgUrl: cleanUrl },
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Dohvaćanje EPG-a nije uspjelo.';
+        setEpgSources((prev) =>
+          prev.map((item) => (item.id === source.id ? { ...item, errorMsg: msg } : item)),
+        );
+        throw err;
+      } finally {
+        inFlightEpgIdsRef.current.delete(source.id);
+        if (inFlightEpgIdsRef.current.size === 0) {
+          setIsLoadingEpg(false);
+        }
+      }
+    },
+    [buildEpgChannelHints, upsertProgramsForEpgSource],
+  );
+
+  // Ensure the playlist's xmltv.php?...&type=xml_plus stays registered as the primary EPG source
+  const ensurePlaylistPrimaryEpg = useCallback(
+    async (
+      epgUrl: string,
+      playlistName: string,
+      playlistSourceId: string,
+      force = false,
+      hintChannels?: Channel[],
+    ) => {
+      const cleanUrl = epgUrl.trim();
+      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return;
+
+      const currentList = epgSourcesRef.current;
+      const existing = currentList.find(
+        (s) =>
+          s.playlistSourceId === playlistSourceId ||
+          (s.kind === 'playlist_primary' && s.url === cleanUrl) ||
+          s.url === cleanUrl,
+      );
+
+      const userHasCustomPrimary = currentList.some(
+        (s) => s.isPrimary && s.kind !== 'playlist_primary',
+      );
+      const shouldBePrimary = existing ? existing.isPrimary || !userHasCustomPrimary : !userHasCustomPrimary;
+
+      let targetSource: EpgSource;
+      if (existing) {
+        targetSource = {
+          ...existing,
+          url: cleanUrl,
+          name:
+            existing.kind === 'playlist_primary'
+              ? `Primarni EPG (${playlistName})`
+              : existing.name,
+          kind: existing.kind === 'url' ? existing.kind : 'playlist_primary',
+          playlistSourceId,
+          isPrimary: shouldBePrimary,
+          enabled: existing.enabled,
+        };
+        setEpgSources((prev) =>
+          prev.map((s) => {
+            if (s.id === existing.id) return targetSource;
+            return shouldBePrimary ? { ...s, isPrimary: false } : s;
+          }),
+        );
+      } else {
+        targetSource = {
+          id: `epg_primary_${playlistSourceId}`,
+          name: `Primarni EPG (${playlistName})`,
+          url: cleanUrl,
+          kind: 'playlist_primary',
+          isPrimary: shouldBePrimary,
+          enabled: true,
+          programCount: 0,
+          playlistSourceId,
+        };
+        setEpgSources((prev) => [
+          ...(shouldBePrimary ? prev.map((s) => ({ ...s, isPrimary: false })) : prev),
+          targetSource,
+        ]);
+      }
+
+      if (shouldBePrimary) {
+        setSettings((prev) =>
+          prev.defaultEpgUrl === cleanUrl ? prev : { ...prev, defaultEpgUrl: cleanUrl },
+        );
+      }
+
+      if (targetSource.enabled) {
+        await fetchEpgForSource(targetSource, force, hintChannels);
+      }
+    },
+    [fetchEpgForSource],
+  );
+
+  const handleAddEpgUrl = useCallback(
+    async (url: string, customName?: string) => {
+      const cleanUrl = url.trim();
+      if (!cleanUrl) return;
+      const existing = epgSourcesRef.current.find((s) => s.url === cleanUrl);
+      if (existing) {
+        await fetchEpgForSource(existing, true);
+        return;
+      }
+
+      let fallbackName = 'Dodatni EPG';
+      try {
+        const host = new URL(cleanUrl).hostname.replace(/^www\./, '');
+        fallbackName = `EPG · ${host}`;
+      } catch {
+        // ignore URL parse error; server validates
+      }
+
+      const hasPrimary = epgSourcesRef.current.some((s) => s.isPrimary);
+      const newSource: EpgSource = {
+        id: `epg_url_${Date.now()}`,
+        name: customName?.trim() || fallbackName,
+        url: cleanUrl,
+        kind: 'url',
+        isPrimary: !hasPrimary,
+        enabled: true,
+        programCount: 0,
+      };
+      setEpgSources((prev) => [...prev, newSource]);
+      await fetchEpgForSource(newSource, true);
+    },
+    [fetchEpgForSource],
+  );
+
+  const handleRefreshEpgSource = useCallback(
+    async (epgSourceId: string) => {
+      const target = epgSourcesRef.current.find((s) => s.id === epgSourceId);
+      if (!target || !target.url) return;
+      await fetchEpgForSource(target, true);
+    },
+    [fetchEpgForSource],
+  );
+
+  const handleRefreshAllEpgSources = useCallback(async () => {
+    const urlSources = epgSourcesRef.current.filter((s) => s.enabled && Boolean(s.url));
+    if (urlSources.length === 0 && settingsRef.current.defaultEpgUrl) {
+      await handleAddEpgUrl(settingsRef.current.defaultEpgUrl, 'Primarni EPG');
+      return;
+    }
+    await Promise.allSettled(urlSources.map((src) => fetchEpgForSource(src, true)));
+  }, [fetchEpgForSource, handleAddEpgUrl]);
+
+  const handleToggleEpgSource = useCallback(
+    (epgSourceId: string) => {
+      const current = epgSourcesRef.current.find((s) => s.id === epgSourceId);
+      if (!current) return;
+      const nextEnabled = !current.enabled;
+
+      setEpgSources((prev) =>
+        prev.map((s) => (s.id === epgSourceId ? { ...s, enabled: nextEnabled } : s)),
+      );
+
+      if (nextEnabled && current.url && current.programCount === 0) {
+        fetchEpgForSource({ ...current, enabled: true }, false).catch(() => {});
+      }
+    },
+    [fetchEpgForSource],
+  );
+
+  const handleSetPrimaryEpgSource = useCallback((epgSourceId: string) => {
+    setEpgSources((prev) =>
+      prev.map((s) => ({
+        ...s,
+        isPrimary: s.id === epgSourceId,
+        enabled: s.id === epgSourceId ? true : s.enabled,
+      })),
+    );
+    const chosen = epgSourcesRef.current.find((s) => s.id === epgSourceId);
+    if (chosen?.url) {
+      setSettings((prev) => ({ ...prev, defaultEpgUrl: chosen.url! }));
     }
   }, []);
 
+  const handleDeleteEpgSource = useCallback((epgSourceId: string) => {
+    setEpgSources((prev) => {
+      const remaining = prev.filter((s) => s.id !== epgSourceId);
+      if (remaining.length > 0 && !remaining.some((s) => s.isPrimary)) {
+        const preferred =
+          remaining.find((s) => s.kind === 'playlist_primary') || remaining[0];
+        return remaining.map((s) => ({ ...s, isPrimary: s.id === preferred.id }));
+      }
+      return remaining;
+    });
+    setEpgPrograms((prev) => prev.filter((p) => (p.epgSourceId || 'default') !== epgSourceId));
+  }, []);
+
   const refreshSingleSource = useCallback(
-    async (source: PlaylistSource): Promise<Channel[]> => {
+    async (source: PlaylistSource, skipEpg = false): Promise<RefreshSingleResult> => {
       if (source.sourceType === 'm3u_url' && source.url) {
         const res = await fetch('/api/iptv/fetch-m3u', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: source.url, sourceId: source.id }),
         });
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           channels?: Channel[];
           detectedEpgUrl?: string;
+          accountInfo?: PortalAccountInfo;
           error?: string;
-        };
+        }>(res, 'M3U osvježavanje neuspješno.');
         if (!res.ok) throw new Error(data.error || 'M3U osvježavanje neuspješno.');
         const fetched = data.channels || [];
-        if (source.epgUrl) {
-          fetchEpgFromUrl(source.epgUrl).catch(() => {});
-        } else if (data.detectedEpgUrl) {
-          fetchEpgFromUrl(data.detectedEpgUrl).catch(() => {});
+        const resolvedEpgUrl = data.detectedEpgUrl || source.epgUrl || undefined;
+        if (!skipEpg && resolvedEpgUrl && /^https?:\/\//i.test(resolvedEpgUrl)) {
+          ensurePlaylistPrimaryEpg(
+            resolvedEpgUrl,
+            source.name,
+            source.id,
+            false,
+            fetched,
+          ).catch(() => {});
         }
-        return fetched;
+        return {
+          channels: fetched,
+          detectedEpgUrl: resolvedEpgUrl,
+          accountInfo: data.accountInfo,
+        };
       }
 
       if (source.sourceType === 'xtream' && source.url && source.username && source.password) {
@@ -207,14 +826,29 @@ function StreamVaultApp() {
             sourceId: source.id,
           }),
         });
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           channels?: Channel[];
           epgUrl?: string;
+          accountInfo?: PortalAccountInfo;
           error?: string;
-        };
+        }>(res, 'Xtream osvježavanje neuspješno.');
         if (!res.ok) throw new Error(data.error || 'Xtream osvježavanje neuspješno.');
-        if (data.epgUrl) fetchEpgFromUrl(data.epgUrl).catch(() => {});
-        return data.channels || [];
+        const fetched = data.channels || [];
+        const resolvedEpgUrl = data.epgUrl || source.epgUrl || undefined;
+        if (!skipEpg && resolvedEpgUrl && /^https?:\/\//i.test(resolvedEpgUrl)) {
+          ensurePlaylistPrimaryEpg(
+            resolvedEpgUrl,
+            source.name,
+            source.id,
+            false,
+            fetched,
+          ).catch(() => {});
+        }
+        return {
+          channels: fetched,
+          detectedEpgUrl: resolvedEpgUrl,
+          accountInfo: data.accountInfo,
+        };
       }
 
       if (source.sourceType === 'stalker' && source.url && source.macAddress) {
@@ -227,83 +861,391 @@ function StreamVaultApp() {
             sourceId: source.id,
           }),
         });
-        const data = (await res.json()) as { channels?: Channel[]; error?: string };
+        const data = await readJsonSafe<{
+          channels?: Channel[];
+          epgPrograms?: EpgProgram[];
+          accountInfo?: PortalAccountInfo;
+          error?: string;
+        }>(res, 'Spajanje na Stalker Portal nije uspjelo.');
         if (!res.ok) throw new Error(data.error || 'Stalker osvježavanje neuspješno.');
-        return data.channels || [];
+        const stalkerEpg = data.epgPrograms || [];
+        if (stalkerEpg.length > 0) {
+          const stEpgId = `epg_stalker_${source.id}`;
+          const stEpgName = `Stalker EPG (${source.name})`;
+          const existingSt = epgSourcesRef.current.find((e) => e.id === stEpgId);
+          const isEnabled = existingSt ? existingSt.enabled : true;
+          const tagged: EpgProgram[] = stalkerEpg.map((p, idx) => ({
+            ...p,
+            id: `${stEpgId}_${idx}_${p.startMs}`,
+            epgSourceId: stEpgId,
+            epgSourceName: stEpgName,
+          }));
+          setEpgSources((prev) => {
+            const hasPrimary = prev.some((e) => e.isPrimary);
+            const found = prev.find((e) => e.id === stEpgId);
+            if (found) {
+              return prev.map((e) =>
+                e.id === stEpgId
+                  ? {
+                      ...e,
+                      name: stEpgName,
+                      programCount: tagged.length,
+                      lastFetchedIso: new Date().toISOString(),
+                      errorMsg: undefined,
+                    }
+                  : e,
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: stEpgId,
+                name: stEpgName,
+                kind: 'playlist_primary',
+                isPrimary: !hasPrimary,
+                enabled: isEnabled,
+                programCount: tagged.length,
+                lastFetchedIso: new Date().toISOString(),
+                playlistSourceId: source.id,
+              },
+            ];
+          });
+          if (isEnabled) {
+            upsertProgramsForEpgSource(stEpgId, tagged);
+          }
+        }
+        return {
+          channels: data.channels || [],
+          accountInfo: data.accountInfo,
+        };
       }
 
-      return [];
+      return { channels: [] };
     },
-    [fetchEpgFromUrl],
+    [ensurePlaylistPrimaryEpg, upsertProgramsForEpgSource],
   );
 
-  const handleRefreshAllSources = useCallback(async () => {
+  const runRefreshSources = useCallback(
+    async (onlyAutoRefreshSources: boolean, targetSourceId?: string) => {
+      if (isRefreshingRef.current) return;
+      const currentSources = sourcesRef.current;
+      if (currentSources.length === 0) return;
+
+      isRefreshingRef.current = true;
+      setIsRefreshing(true);
+      try {
+        const updatedSources: PlaylistSource[] = [];
+        const refreshedSourceIds = new Set<string>();
+        const mergedChannels: Channel[] = [];
+        let primaryEpgCandidate: { url: string; name: string; id: string } | null = null;
+
+        for (const src of currentSources) {
+          if (targetSourceId && src.id !== targetSourceId) {
+            updatedSources.push(src);
+            continue;
+          }
+
+          if (src.sourceType === 'm3u_file') {
+            updatedSources.push(src);
+            if ((!onlyAutoRefreshSources || targetSourceId === src.id) && src.rawM3uContent) {
+              const parsed = parseM3uClient(src.rawM3uContent, src.id);
+              mergedChannels.push(...parsed.channels);
+              refreshedSourceIds.add(src.id);
+              loadedSourceIdsRef.current.add(src.id);
+              const epgUrl = src.epgUrl || parsed.detectedEpgUrl;
+              if (!primaryEpgCandidate && epgUrl && /^https?:\/\//i.test(epgUrl)) {
+                primaryEpgCandidate = { url: epgUrl, name: src.name, id: src.id };
+              }
+            }
+            continue;
+          }
+
+          if (onlyAutoRefreshSources && !src.autoRefresh && !targetSourceId) {
+            updatedSources.push(src);
+            continue;
+          }
+
+          try {
+            const result = await refreshSingleSource(src, true);
+            mergedChannels.push(...result.channels);
+            refreshedSourceIds.add(src.id);
+            loadedSourceIdsRef.current.add(src.id);
+            const nextEpg = result.detectedEpgUrl || src.epgUrl;
+            if (!primaryEpgCandidate && nextEpg && /^https?:\/\//i.test(nextEpg)) {
+              primaryEpgCandidate = { url: nextEpg, name: src.name, id: src.id };
+            }
+            updatedSources.push({
+              ...src,
+              epgUrl: nextEpg,
+              channelCount: result.channels.length,
+              lastRefreshedIso: new Date().toISOString(),
+              expDateIso: result.accountInfo?.expDateIso ?? src.expDateIso,
+              maxConnections: result.accountInfo?.maxConnections ?? src.maxConnections,
+              activeConnections: result.accountInfo?.activeConnections ?? src.activeConnections,
+              accountStatus: result.accountInfo?.accountStatus ?? src.accountStatus,
+            });
+          } catch {
+            updatedSources.push(src);
+          }
+        }
+
+        if (refreshedSourceIds.size > 0) {
+          setChannels((prev) => [
+            ...prev.filter((c) => !refreshedSourceIds.has(c.sourceId)),
+            ...mergedChannels,
+          ]);
+        }
+        setSources(updatedSources);
+
+        if (primaryEpgCandidate) {
+          await ensurePlaylistPrimaryEpg(
+            primaryEpgCandidate.url,
+            primaryEpgCandidate.name,
+            primaryEpgCandidate.id,
+            !onlyAutoRefreshSources,
+            mergedChannels,
+          ).catch(() => {});
+        }
+        // Also refresh any additional enabled URL EPG sources so multi-source EPG stays fresh
+        const extraEpgSources = epgSourcesRef.current.filter(
+          (s) =>
+            s.enabled &&
+            Boolean(s.url) &&
+            /^https?:\/\//i.test(s.url!) &&
+            s.url !== primaryEpgCandidate?.url,
+        );
+        if (extraEpgSources.length > 0) {
+          await Promise.allSettled(
+            extraEpgSources.map((s) =>
+              fetchEpgForSource(s, !onlyAutoRefreshSources, mergedChannels),
+            ),
+          );
+        }
+        setLastGlobalRefreshIso(new Date().toISOString());
+      } finally {
+        isRefreshingRef.current = false;
+        setIsRefreshing(false);
+      }
+    },
+    [ensurePlaylistPrimaryEpg, fetchEpgForSource, refreshSingleSource],
+  );
+
+  const handleRefreshAllSources = useCallback(() => {
+    const activeSid = selectedSourceIdRef.current;
+    if (activeSid && activeSid !== 'all') {
+      return runRefreshSources(false, activeSid);
+    }
+    return runRefreshSources(false);
+  }, [runRefreshSources]);
+
+  const handleSelectSource = useCallback(
+    (sourceId: string) => {
+      setSelectedSourceId(sourceId);
+      if (sourceId === 'all') return;
+
+      const target = sourcesRef.current.find((s) => s.id === sourceId);
+      if (!target) return;
+
+      const currentlyLocked = Boolean(
+        target.isLocked && !unlockedSourceIdsRef.current.includes(sourceId),
+      );
+      if (currentlyLocked) {
+        setActiveChannel(null);
+        return;
+      }
+
+      const existingForSource = channelsRef.current.filter((c) => c.sourceId === sourceId);
+      if (existingForSource.length > 0) {
+        setActiveChannel(existingForSource[0]);
+      } else {
+        setActiveChannel(null);
+      }
+
+      if (target.sourceType === 'm3u_file') {
+        if (existingForSource.length === 0 && target.rawM3uContent) {
+          const parsed = parseM3uClient(target.rawM3uContent, target.id);
+          setChannels((prev) => [
+            ...prev.filter((c) => c.sourceId !== target.id),
+            ...parsed.channels,
+          ]);
+          if (parsed.channels[0]) setActiveChannel(parsed.channels[0]);
+          loadedSourceIdsRef.current.add(target.id);
+        }
+        if (target.epgUrl) {
+          ensurePlaylistPrimaryEpg(target.epgUrl, target.name, target.id, false).catch(() => {});
+        }
+        return;
+      }
+
+      // Only load this specific Stalker / Xtream / M3U source when selected if not loaded in this session
+      if (!loadedSourceIdsRef.current.has(sourceId) || existingForSource.length === 0) {
+        runRefreshSources(false, sourceId).catch(() => {});
+      } else if (target.epgUrl) {
+        ensurePlaylistPrimaryEpg(target.epgUrl, target.name, target.id, false).catch(() => {});
+      }
+    },
+    [ensurePlaylistPrimaryEpg, runRefreshSources],
+  );
+
+  // Playlist PIN Management handlers
+  const handleSetPlaylistPin = useCallback(
+    async (newPin: string, currentPin?: string) => {
+      const existing = playlistPinConfigRef.current;
+      if (existing) {
+        const ok = await verifyPlaylistPin(currentPin || '', existing);
+        if (!ok) {
+          throw new Error('Trenutni PIN nije točan.');
+        }
+      }
+      const nextConfig = await hashPlaylistPin(newPin);
+      setPlaylistPinConfig(nextConfig);
+    },
+    [],
+  );
+
+  const handleRemovePlaylistPin = useCallback(async (currentPin: string) => {
+    const existing = playlistPinConfigRef.current;
+    if (!existing) return;
+    const ok = await verifyPlaylistPin(currentPin, existing);
+    if (!ok) {
+      throw new Error('Uneseni PIN nije točan.');
+    }
+    setPlaylistPinConfig(null);
+    setSources((prev) => prev.map((s) => (s.isLocked ? { ...s, isLocked: false } : s)));
+    setUnlockedSourceIds([]);
+  }, []);
+
+  const handleLockSourceWithPin = useCallback(
+    async (sourceId: string, newPinIfNeeded?: string) => {
+      if (!playlistPinConfigRef.current) {
+        if (!newPinIfNeeded || newPinIfNeeded.trim().length < 4) {
+          throw new Error('Postavite PIN od najmanje 4 znaka za zaključavanje liste.');
+        }
+        const cfg = await hashPlaylistPin(newPinIfNeeded);
+        setPlaylistPinConfig(cfg);
+      }
+      setSources((prev) =>
+        prev.map((s) => (s.id === sourceId ? { ...s, isLocked: true } : s)),
+      );
+      setUnlockedSourceIds((prev) => prev.filter((id) => id !== sourceId));
+      setActiveChannel((prev) => (prev && prev.sourceId === sourceId ? null : prev));
+    },
+    [],
+  );
+
+  const handleRemoveSourceLock = useCallback(async (sourceId: string, pin: string) => {
+    const cfg = playlistPinConfigRef.current;
+    if (cfg) {
+      const ok = await verifyPlaylistPin(pin, cfg);
+      if (!ok) {
+        throw new Error('Neispravan PIN za otključavanje liste.');
+      }
+    }
+    setSources((prev) =>
+      prev.map((s) => (s.id === sourceId ? { ...s, isLocked: false } : s)),
+    );
+    setUnlockedSourceIds((prev) => prev.filter((id) => id !== sourceId));
+  }, []);
+
+  const handleUnlockSourceSession = useCallback(
+    async (sourceId: string, pin: string): Promise<boolean> => {
+      const cfg = playlistPinConfigRef.current;
+      if (!cfg) {
+        setUnlockedSourceIds((prev) => (prev.includes(sourceId) ? prev : [...prev, sourceId]));
+        return true;
+      }
+      const ok = await verifyPlaylistPin(pin, cfg);
+      if (!ok) return false;
+
+      setUnlockedSourceIds((prev) => (prev.includes(sourceId) ? prev : [...prev, sourceId]));
+      const target = sourcesRef.current.find((s) => s.id === sourceId);
+      if (target) {
+        const existing = channelsRef.current.filter((c) => c.sourceId === sourceId);
+        if (existing.length > 0) {
+          setActiveChannel(existing[0]);
+          if (target.epgUrl && /^https?:\/\//i.test(target.epgUrl)) {
+            ensurePlaylistPrimaryEpg(target.epgUrl, target.name, target.id, false, existing).catch(
+              () => {},
+            );
+          }
+        } else if (target.sourceType !== 'm3u_file') {
+          runRefreshSources(false, sourceId).catch(() => {});
+        }
+      }
+      return true;
+    },
+    [ensurePlaylistPrimaryEpg, runRefreshSources],
+  );
+
+  const handleLockSourceSession = useCallback((sourceId: string) => {
+    setUnlockedSourceIds((prev) => prev.filter((id) => id !== sourceId));
+    setActiveChannel((prev) => (prev && prev.sourceId === sourceId ? null : prev));
+  }, []);
+
+  // Auto-refresh at most once on startup (only the active selected source if stale > 15 min)
+  useEffect(() => {
+    if (hasAutoRefreshedOnStartRef.current) return;
+    if (!settings.autoRefreshOnStart) return;
     const currentSources = sourcesRef.current;
     if (currentSources.length === 0) return;
-    setIsRefreshing(true);
-    try {
-      const updatedSources: PlaylistSource[] = [];
-      const mergedChannels: Channel[] = [];
 
-      for (const src of currentSources) {
-        if (src.sourceType === 'm3u_file') {
-          updatedSources.push(src);
-          if (src.rawM3uContent) {
-            const parsed = parseM3uClient(src.rawM3uContent, src.id);
-            mergedChannels.push(...parsed.channels);
-          }
-          continue;
-        }
-        try {
-          const fresh = await refreshSingleSource(src);
-          mergedChannels.push(...fresh);
-          updatedSources.push({
-            ...src,
-            channelCount: fresh.length,
-            lastRefreshedIso: new Date().toISOString(),
-          });
-        } catch {
-          updatedSources.push(src);
-        }
-      }
+    hasAutoRefreshedOnStartRef.current = true;
+    const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    const activeSid = selectedSourceIdRef.current;
+    const target =
+      activeSid && activeSid !== 'all'
+        ? currentSources.find((s) => s.id === activeSid)
+        : undefined;
 
-      if (mergedChannels.length > 0) {
-        setChannels((prev) => {
-          const fileChannels = prev.filter(
-            (c) =>
-              currentSources.find((s) => s.id === c.sourceId)?.sourceType === 'm3u_file' &&
-              !mergedChannels.some((mc) => mc.id === c.id),
-          );
-          return [...mergedChannels, ...fileChannels];
-        });
+    if (target) {
+      if (target.sourceType === 'm3u_file' || !target.autoRefresh) return;
+      const ts = target.lastRefreshedIso ? Date.parse(target.lastRefreshedIso) : NaN;
+      if (Number.isNaN(ts) || ts < fifteenMinAgo) {
+        runRefreshSources(true, target.id).catch(() => {});
       }
-      setSources(updatedSources);
-      if (settingsRef.current.defaultEpgUrl) {
-        await fetchEpgFromUrl(settingsRef.current.defaultEpgUrl).catch(() => {});
-      }
-      setLastGlobalRefreshIso(new Date().toISOString());
-    } finally {
-      setIsRefreshing(false);
+      return;
     }
-  }, [fetchEpgFromUrl, refreshSingleSource]);
 
-  // Auto-refresh on launch AND whenever user re-enters the app (visibilitychange)
+    const needsRefresh = currentSources.some((s) => {
+      if (s.sourceType === 'm3u_file' || !s.autoRefresh) return false;
+      if (!s.lastRefreshedIso) return true;
+      const ts = Date.parse(s.lastRefreshedIso);
+      return Number.isNaN(ts) || ts < fifteenMinAgo;
+    });
+    if (needsRefresh) {
+      runRefreshSources(true).catch(() => {});
+    }
+  }, [runRefreshSources, settings.autoRefreshOnStart]);
+
+  // Hydrate enabled EPG sources once per session on startup so full XMLTV guide is available
   useEffect(() => {
-    if (settings.autoRefreshOnStart && sourcesRef.current.length > 0) {
-      handleRefreshAllSources().catch(() => {});
+    if (hasHydratedEpgOnStartRef.current) return;
+    const enabledUrlSources = epgSourcesRef.current.filter(
+      (s) => s.enabled && s.url && /^https?:\/\//i.test(s.url),
+    );
+    if (enabledUrlSources.length === 0) return;
+
+    const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    const needsHydrate =
+      epgPrograms.length < 1000 ||
+      enabledUrlSources.some((s) => {
+        if (!s.lastFetchedIso) return true;
+        const ts = Date.parse(s.lastFetchedIso);
+        return Number.isNaN(ts) || ts < fifteenMinAgo;
+      });
+    if (!needsHydrate) {
+      hasHydratedEpgOnStartRef.current = true;
+      return;
     }
-    const onVisibilityChange = () => {
-      if (
-        document.visibilityState === 'visible' &&
-        settingsRef.current.autoRefreshOnStart &&
-        sourcesRef.current.length > 0
-      ) {
-        handleRefreshAllSources().catch(() => {});
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [handleRefreshAllSources, settings.autoRefreshOnStart]);
+
+    hasHydratedEpgOnStartRef.current = true;
+    const timer = window.setTimeout(() => {
+      Promise.allSettled(
+        enabledUrlSources.map((s) => fetchEpgForSource(s, true)),
+      ).catch(() => {});
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [epgPrograms.length, fetchEpgForSource]);
 
   // Firebase initialization & connection validation
   useEffect(() => {
@@ -322,7 +1264,11 @@ function StreamVaultApp() {
               email: firebaseUser.email || 'user@example.com',
               displayName: firebaseUser.displayName || 'TV Box Korisnik',
               autoRefreshOnStart: settingsRef.current.autoRefreshOnStart,
-              preferredFormat: settingsRef.current.preferredFormat,
+              preferredFormat:
+                settingsRef.current.preferredFormat === 'dash' ||
+                settingsRef.current.preferredFormat === 'rtsp'
+                  ? 'auto'
+                  : settingsRef.current.preferredFormat,
               playerEngine: settingsRef.current.playerEngine,
               defaultEpgUrl: settingsRef.current.defaultEpgUrl,
               activeDeviceName: settingsRef.current.activeDeviceName,
@@ -383,7 +1329,11 @@ function StreamVaultApp() {
           const map = new Map(prev.map((s) => [s.id, s]));
           for (const cs of cloudSources) {
             const existing = map.get(cs.id);
-            map.set(cs.id, { ...existing, ...cs });
+            map.set(cs.id, {
+              ...existing,
+              ...cs,
+              epgUrl: cs.epgUrl || existing?.epgUrl,
+            });
           }
           return Array.from(map.values());
         });
@@ -509,34 +1459,45 @@ function StreamVaultApp() {
     }
   };
 
-  // Source actions
-  const handleAddM3uUrl = async (payload: {
-    name: string;
-    url: string;
-    epgUrl?: string;
-    autoRefresh: boolean;
-  }) => {
-    const id = `m3u_${Date.now()}`;
-    const newSource: PlaylistSource = {
-      id,
-      name: payload.name,
-      sourceType: 'm3u_url',
-      url: payload.url,
-      epgUrl: payload.epgUrl,
-      autoRefresh: payload.autoRefresh,
-      channelCount: 0,
-    };
-    const fetched = await refreshSingleSource(newSource);
-    const finalized: PlaylistSource = {
-      ...newSource,
-      channelCount: fetched.length,
-      lastRefreshedIso: new Date().toISOString(),
-    };
-    setSources((prev) => [...prev, finalized]);
-    setChannels((prev) => [...prev, ...fetched]);
-    if (fetched[0]) setActiveChannel(fetched[0]);
-    await syncSourceToFirestore(finalized);
-  };
+  const handleAddM3uUrl = useCallback(
+    async (payload: {
+      name: string;
+      url: string;
+      epgUrl?: string;
+      autoRefresh: boolean;
+      isLocked?: boolean;
+    }) => {
+      const id = `m3u_${Date.now()}`;
+      const newSource: PlaylistSource = {
+        id,
+        name: payload.name,
+        sourceType: 'm3u_url',
+        url: payload.url,
+        epgUrl: payload.epgUrl,
+        autoRefresh: payload.autoRefresh,
+        channelCount: 0,
+        isLocked: Boolean(payload.isLocked && playlistPinConfigRef.current),
+      };
+      const result = await refreshSingleSource(newSource);
+      const finalized: PlaylistSource = {
+        ...newSource,
+        epgUrl: newSource.epgUrl || result.detectedEpgUrl,
+        channelCount: result.channels.length,
+        lastRefreshedIso: new Date().toISOString(),
+        expDateIso: result.accountInfo?.expDateIso,
+        maxConnections: result.accountInfo?.maxConnections,
+        activeConnections: result.accountInfo?.activeConnections,
+        accountStatus: result.accountInfo?.accountStatus,
+      };
+      loadedSourceIdsRef.current.add(id);
+      setSources((prev) => [...prev, finalized]);
+      setChannels((prev) => [...prev, ...result.channels]);
+      setSelectedSourceId(id);
+      if (!finalized.isLocked && result.channels[0]) setActiveChannel(result.channels[0]);
+      await syncSourceToFirestore(finalized);
+    },
+    [refreshSingleSource],
+  );
 
   const handleUploadM3uFile = async (file: File, customName?: string) => {
     const text = await file.text();
@@ -555,78 +1516,249 @@ function StreamVaultApp() {
       lastRefreshedIso: new Date().toISOString(),
       rawM3uContent: text.slice(0, 400000),
     };
+    loadedSourceIdsRef.current.add(id);
     setSources((prev) => [...prev, src]);
     setChannels((prev) => [...prev, ...parsed.channels]);
+    setSelectedSourceId(id);
     setActiveChannel(parsed.channels[0]);
     if (parsed.detectedEpgUrl) {
-      fetchEpgFromUrl(parsed.detectedEpgUrl).catch(() => {});
+      ensurePlaylistPrimaryEpg(parsed.detectedEpgUrl, src.name, id, true).catch(() => {});
     }
     await syncSourceToFirestore(src);
   };
 
-  const handleAddXtream = async (payload: {
-    name: string;
-    serverUrl: string;
-    username: string;
-    password: string;
-    autoRefresh: boolean;
-  }) => {
-    const id = `xt_${Date.now()}`;
-    const src: PlaylistSource = {
-      id,
-      name: payload.name,
-      sourceType: 'xtream',
-      url: payload.serverUrl,
-      username: payload.username,
-      password: payload.password,
-      autoRefresh: payload.autoRefresh,
-      channelCount: 0,
-    };
-    const fetched = await refreshSingleSource(src);
-    const finalized: PlaylistSource = {
-      ...src,
-      channelCount: fetched.length,
-      lastRefreshedIso: new Date().toISOString(),
-    };
-    setSources((prev) => [...prev, finalized]);
-    setChannels((prev) => [...prev, ...fetched]);
-    if (fetched[0]) setActiveChannel(fetched[0]);
-    await syncSourceToFirestore(finalized);
-  };
+  const handleAddXtream = useCallback(
+    async (payload: {
+      name: string;
+      serverUrl: string;
+      username: string;
+      password: string;
+      autoRefresh: boolean;
+      isLocked?: boolean;
+    }) => {
+      const id = `xt_${Date.now()}`;
+      const src: PlaylistSource = {
+        id,
+        name: payload.name,
+        sourceType: 'xtream',
+        url: payload.serverUrl,
+        username: payload.username,
+        password: payload.password,
+        autoRefresh: payload.autoRefresh,
+        channelCount: 0,
+        isLocked: Boolean(payload.isLocked && playlistPinConfigRef.current),
+      };
+      const result = await refreshSingleSource(src);
+      const finalized: PlaylistSource = {
+        ...src,
+        epgUrl: result.detectedEpgUrl,
+        channelCount: result.channels.length,
+        lastRefreshedIso: new Date().toISOString(),
+        expDateIso: result.accountInfo?.expDateIso,
+        maxConnections: result.accountInfo?.maxConnections,
+        activeConnections: result.accountInfo?.activeConnections,
+        accountStatus: result.accountInfo?.accountStatus,
+      };
+      loadedSourceIdsRef.current.add(id);
+      setSources((prev) => [...prev, finalized]);
+      setChannels((prev) => [...prev, ...result.channels]);
+      setSelectedSourceId(id);
+      if (!finalized.isLocked && result.channels[0]) setActiveChannel(result.channels[0]);
+      await syncSourceToFirestore(finalized);
+    },
+    [refreshSingleSource],
+  );
 
-  const handleAddStalker = async (payload: {
-    name: string;
-    portalUrl: string;
-    macAddress: string;
-    autoRefresh: boolean;
-  }) => {
-    const id = `st_${Date.now()}`;
-    const src: PlaylistSource = {
-      id,
-      name: payload.name,
-      sourceType: 'stalker',
-      url: payload.portalUrl,
-      macAddress: payload.macAddress.toUpperCase(),
-      autoRefresh: payload.autoRefresh,
-      channelCount: 0,
-    };
-    const fetched = await refreshSingleSource(src);
-    const finalized: PlaylistSource = {
-      ...src,
-      channelCount: fetched.length,
-      lastRefreshedIso: new Date().toISOString(),
-    };
-    setSources((prev) => [...prev, finalized]);
-    setChannels((prev) => [...prev, ...fetched]);
-    if (fetched[0]) setActiveChannel(fetched[0]);
-    await syncSourceToFirestore(finalized);
-  };
+  const handleAddStalker = useCallback(
+    async (payload: {
+      name: string;
+      portalUrl: string;
+      macAddress: string;
+      autoRefresh: boolean;
+      isLocked?: boolean;
+    }) => {
+      const id = `st_${Date.now()}`;
+      const src: PlaylistSource = {
+        id,
+        name: payload.name,
+        sourceType: 'stalker',
+        url: payload.portalUrl,
+        macAddress: payload.macAddress.toUpperCase(),
+        autoRefresh: payload.autoRefresh,
+        channelCount: 0,
+        isLocked: Boolean(payload.isLocked && playlistPinConfigRef.current),
+      };
+      const result = await refreshSingleSource(src);
+      const finalized: PlaylistSource = {
+        ...src,
+        channelCount: result.channels.length,
+        lastRefreshedIso: new Date().toISOString(),
+        expDateIso: result.accountInfo?.expDateIso,
+        maxConnections: result.accountInfo?.maxConnections,
+        activeConnections: result.accountInfo?.activeConnections,
+        accountStatus: result.accountInfo?.accountStatus,
+      };
+      loadedSourceIdsRef.current.add(id);
+      setSources((prev) => [...prev, finalized]);
+      setChannels((prev) => [...prev, ...result.channels]);
+      setSelectedSourceId(id);
+      if (!finalized.isLocked && result.channels[0]) setActiveChannel(result.channels[0]);
+      await syncSourceToFirestore(finalized);
+    },
+    [refreshSingleSource],
+  );
+
+  const createWebImportSession = useCallback(async () => {
+    const res = await fetch('/api/web-import/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        macAddress: deviceIdentity.macAddress,
+        deviceKey: deviceIdentity.deviceKey,
+      }),
+    });
+    const data = await readJsonSafe<WebImportSessionInfo & { error?: string }>(
+      res,
+      'Kreiranje web sesije nije uspjelo.',
+    );
+    if (!res.ok) throw new Error(data.error || 'Kreiranje web sesije nije uspjelo.');
+    setWebImportNotice(null);
+    setWebImportSession(data);
+    return data;
+  }, [deviceIdentity.deviceKey, deviceIdentity.macAddress]);
+
+  const pollWebImportSession = useCallback(
+    async (sessionOverride?: WebImportSessionInfo | null) => {
+      const sess = sessionOverride ?? webImportSession;
+      if (!sess) return 0;
+      const res = await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}`, {
+        headers: { 'x-session-token': sess.secretToken },
+      });
+      if (res.status === 404) {
+        setWebImportSession(null);
+        return 0;
+      }
+      if (!res.ok) return 0;
+      const data = (await res.json()) as { items?: WebImportQueuedItem[] };
+      const items = data.items || [];
+      if (items.length === 0) return 0;
+
+      const consumedIds: string[] = [];
+      for (const item of items) {
+        try {
+          if (item.sourceType === 'm3u_url' && item.url) {
+            await handleAddM3uUrl({
+              name: item.name,
+              url: item.url,
+              epgUrl: item.epgUrl,
+              autoRefresh: true,
+              isLocked: item.lockWithPin,
+            });
+          } else if (item.sourceType === 'm3u_file' && item.rawM3uContent) {
+            const id = `webfile_${Date.now()}`;
+            const parsed = parseM3uClient(item.rawM3uContent, id);
+            if (parsed.channels.length === 0) {
+              throw new Error('U zalijepljenoj M3U listi nisu pronađeni streamovi.');
+            }
+            const shouldLock = Boolean(item.lockWithPin && playlistPinConfigRef.current);
+            const src: PlaylistSource = {
+              id,
+              name: item.name,
+              sourceType: 'm3u_file',
+              epgUrl: item.epgUrl || parsed.detectedEpgUrl || undefined,
+              autoRefresh: false,
+              channelCount: parsed.channels.length,
+              lastRefreshedIso: new Date().toISOString(),
+              rawM3uContent: item.rawM3uContent.slice(0, 400000),
+              isLocked: shouldLock,
+            };
+            loadedSourceIdsRef.current.add(id);
+            setSources((prev) => [...prev, src]);
+            setChannels((prev) => [...prev, ...parsed.channels]);
+            setSelectedSourceId(id);
+            if (!shouldLock && parsed.channels[0]) setActiveChannel(parsed.channels[0]);
+            if (src.epgUrl) {
+              ensurePlaylistPrimaryEpg(src.epgUrl, src.name, id, true).catch(() => {});
+            }
+            await syncSourceToFirestore(src);
+          } else if (
+            item.sourceType === 'xtream' &&
+            item.url &&
+            item.username &&
+            item.password
+          ) {
+            await handleAddXtream({
+              name: item.name,
+              serverUrl: item.url,
+              username: item.username,
+              password: item.password,
+              autoRefresh: true,
+              isLocked: item.lockWithPin,
+            });
+          } else if (item.sourceType === 'stalker' && item.url && item.macAddress) {
+            await handleAddStalker({
+              name: item.name,
+              portalUrl: item.url,
+              macAddress: item.macAddress,
+              autoRefresh: true,
+              isLocked: item.lockWithPin,
+            });
+          }
+          consumedIds.push(item.id);
+          setWebImportNotice(`Uvezeno preko web sučelja: "${item.name}".`);
+        } catch (err) {
+          consumedIds.push(item.id);
+          setWebImportNotice(
+            `Greška pri uvozu "${item.name}": ${
+              err instanceof Error ? err.message : 'Neuspješan uvoz.'
+            }`,
+          );
+        }
+      }
+
+      if (consumedIds.length > 0) {
+        await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}/consume`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-session-token': sess.secretToken,
+          },
+          body: JSON.stringify({ itemIds: consumedIds }),
+        }).catch(() => {});
+      }
+      return consumedIds.length;
+    },
+    [
+      ensurePlaylistPrimaryEpg,
+      handleAddM3uUrl,
+      handleAddStalker,
+      handleAddXtream,
+      webImportSession,
+    ],
+  );
+
+  useEffect(() => {
+    if (!webImportSession) {
+      createWebImportSession().catch(() => {});
+      return;
+    }
+    const pollInterval = activeTab === 'sources' ? 3500 : 8000;
+    const timer = window.setInterval(() => {
+      if (Date.now() > webImportSession.expiresAt) {
+        setWebImportSession(null);
+        return;
+      }
+      pollWebImportSession(webImportSession).catch(() => {});
+    }, pollInterval);
+    return () => window.clearInterval(timer);
+  }, [activeTab, createWebImportSession, pollWebImportSession, webImportSession]);
 
   const handleLoadTestStreams = () => {
     const { m3uText, xmltvText } = getPublicTestPlaylistAndEpg();
     const id = 'public_test_hls';
+    const testEpgId = 'epg_public_test';
     const parsedM3u = parseM3uClient(m3uText, id);
-    const parsedEpg = parseXmltvClient(xmltvText);
+    const parsedEpg = parseXmltvClient(xmltvText, testEpgId, 'Testni XMLTV');
 
     const testSource: PlaylistSource = {
       id,
@@ -638,6 +1770,7 @@ function StreamVaultApp() {
       rawM3uContent: m3uText,
     };
 
+    loadedSourceIdsRef.current.add(id);
     setSources((prev) => [
       ...prev.filter((s) => s.id !== id),
       testSource,
@@ -646,7 +1779,21 @@ function StreamVaultApp() {
       ...prev.filter((c) => c.sourceId !== id),
       ...parsedM3u.channels,
     ]);
-    setEpgPrograms(parsedEpg);
+    setSelectedSourceId(id);
+    setEpgSources((prev) => {
+      const hasPrimary = prev.some((s) => s.isPrimary);
+      const nextItem: EpgSource = {
+        id: testEpgId,
+        name: 'Testni XMLTV',
+        kind: 'file',
+        isPrimary: !hasPrimary,
+        enabled: true,
+        programCount: parsedEpg.length,
+        lastFetchedIso: new Date().toISOString(),
+      };
+      return [...prev.filter((s) => s.id !== testEpgId), nextItem];
+    });
+    upsertProgramsForEpgSource(testEpgId, parsedEpg);
     setActiveChannel(parsedM3u.channels[0]);
   };
 
@@ -655,10 +1802,14 @@ function StreamVaultApp() {
     setSettings(next);
     if (user) {
       const path = `users/${user.uid}`;
+      const firestorePreferredFormat =
+        next.preferredFormat === 'dash' || next.preferredFormat === 'rtsp'
+          ? 'auto'
+          : next.preferredFormat;
       try {
         await updateDoc(doc(db, path), {
           autoRefreshOnStart: next.autoRefreshOnStart,
-          preferredFormat: next.preferredFormat,
+          preferredFormat: firestorePreferredFormat,
           playerEngine: next.playerEngine,
           defaultEpgUrl: next.defaultEpgUrl.slice(0, 1000),
           activeDeviceName: next.activeDeviceName.slice(0, 100),
@@ -686,8 +1837,8 @@ function StreamVaultApp() {
   const handleSetOrUnlockMasterPin = async (pin: string): Promise<boolean> => {
     const existingVerifier = localStorage.getItem(STORAGE_KEYS.pinCheck);
     if (!existingVerifier) {
-      const checkEnvelope = await encryptTextAesGcm('STREAMVAULT_OK', pin);
-      localStorage.setItem(STORAGE_KEYS.pinCheck, JSON.stringify(checkEnvelope));
+      const checkEnvelope = await encryptTextAesGcm('WIZARD_IPTV_OK', pin);
+      writeLocalJsonSafe(STORAGE_KEYS.pinCheck, checkEnvelope, 50_000);
       setMasterPinSet(true);
       setUnlockedPin(pin);
       return true;
@@ -705,7 +1856,7 @@ function StreamVaultApp() {
         parsed.iv,
         pin,
       );
-      if (verified !== 'STREAMVAULT_OK') return false;
+      if (verified !== 'WIZARD_IPTV_OK' && verified !== 'STREAMVAULT_OK') return false;
       setUnlockedPin(pin);
 
       // Decrypt existing vault entries in memory
@@ -800,20 +1951,39 @@ function StreamVaultApp() {
     { id: 'epg', label: 'EPG Vodič' },
     { id: 'sources', label: 'Izvori i Liste' },
     { id: 'vault', label: 'Cloud i Ključevi' },
-    { id: 'flutter', label: 'Flutter Projekt' },
   ];
 
   return (
-    <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
+    <div className="min-h-screen sv-text flex flex-col relative">
+      {/* Earth & Space Orbital Backdrop with theme-aware contrast scrim */}
+      <div
+        className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        aria-hidden="true"
+      >
+        <img
+          src={earthSpaceBackdrop}
+          alt=""
+          className="w-full h-full object-cover transition-opacity duration-200"
+          style={{ opacity: 'var(--sv-backdrop-opacity)' }}
+        />
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              'linear-gradient(to bottom, var(--sv-scrim-from), var(--sv-scrim-via), var(--sv-scrim-to))',
+          }}
+        />
+      </div>
+
       {/* Strict 3-zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 bg-[#0B0F17]/95 backdrop-blur border-b border-slate-800/90">
-        <div className="max-w-[1440px] mx-auto px-6 py-3.5 flex items-center justify-between gap-6">
+      <header className="sticky top-0 z-30 sv-header backdrop-blur-md border-b sv-border">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 py-2.5 sm:py-3.5 flex items-center justify-between gap-3 sm:gap-6">
           <button
             type="button"
             onClick={() => setActiveTab('live')}
-            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 text-left"
+            className="text-base sm:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left"
           >
-            StreamVault IPTV
+            Wizard IPTV
           </button>
 
           <nav className="hidden md:flex items-center gap-5">
@@ -824,8 +1994,8 @@ function StreamVaultApp() {
                 onClick={() => setActiveTab(item.id)}
                 className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 pb-0.5 border-b-2 ${
                   activeTab === item.id
-                    ? 'text-white border-blue-500'
-                    : 'text-slate-400 border-transparent hover:text-slate-100'
+                    ? 'sv-text border-[var(--sv-accent)]'
+                    : 'sv-text-muted border-transparent hover:opacity-90'
                 }`}
               >
                 {item.label}
@@ -838,7 +2008,7 @@ function StreamVaultApp() {
               type="button"
               disabled={isRefreshing}
               onClick={handleRefreshAllSources}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-3 sm:px-4 py-2 min-h-[38px] text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               Osvježi liste
@@ -846,17 +2016,17 @@ function StreamVaultApp() {
           </div>
         </div>
 
-        {/* Mobile navigation row */}
-        <div className="md:hidden border-t border-slate-800/80 px-4 py-2 flex items-center gap-3 overflow-x-auto">
+        {/* Mobile & Tablet navigation row */}
+        <div className="md:hidden border-t sv-border px-3 py-1.5 flex items-center gap-2 overflow-x-auto scrollbar-none">
           {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`text-xs font-medium px-2.5 py-1.5 rounded-md whitespace-nowrap shrink-0 ${
+              className={`text-xs font-medium px-3 py-1.5 min-h-[36px] rounded-md whitespace-nowrap shrink-0 ${
                 activeTab === item.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-slate-100'
+                  ? 'sv-accent-bg'
+                  : 'sv-text-muted sv-hover'
               }`}
             >
               {item.label}
@@ -865,17 +2035,35 @@ function StreamVaultApp() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6">
+      <main className="relative z-10 flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6">
         {(activeTab === 'live' || activeTab === 'vod' || activeTab === 'series') && (
           <LiveTvView
             mode={activeTab}
+            sources={sources}
+            selectedSourceId={selectedSourceId}
+            unlockedSourceIds={unlockedSourceIds}
+            isRefreshingSource={isRefreshing}
             channels={channels}
             epgPrograms={epgPrograms}
+            epgSources={epgSources}
             activeChannel={activeChannel}
             favorites={favorites}
             preferredFormat={settings.preferredFormat}
-            playerEngine={settings.playerEngine}
+            decoderMode={settings.decoderMode}
+            prefer4k={settings.prefer4k}
+            uiTheme={settings.uiTheme}
             useStreamProxy={settings.useStreamProxy}
+            hideAdultContent={settings.hideAdultContent}
+            onSelectSource={handleSelectSource}
+            onUnlockSource={handleUnlockSourceSession}
+            onLockSource={handleLockSourceSession}
+            onRefreshSelectedSource={(sid) => {
+              if (sid === 'all') {
+                runRefreshSources(false).catch(() => {});
+              } else {
+                runRefreshSources(false, sid).catch(() => {});
+              }
+            }}
             onSelectChannel={setActiveChannel}
             onToggleFavorite={(chId) =>
               setFavorites((prev) =>
@@ -885,33 +2073,77 @@ function StreamVaultApp() {
             onToggleProxy={() =>
               handleUpdateSettings({ useStreamProxy: !settings.useStreamProxy })
             }
-            onToggleEngine={() =>
-              handleUpdateSettings({
-                playerEngine:
-                  settings.playerEngine === 'media3_exoplayer'
-                    ? 'media_kit'
-                    : settings.playerEngine === 'media_kit'
-                      ? 'vlc'
-                      : 'media3_exoplayer',
-              })
-            }
+            onCycleTheme={() => {
+              const idx = THEME_CYCLE_ORDER.indexOf(settings.uiTheme);
+              const nextTheme =
+                THEME_CYCLE_ORDER[(idx + 1) % THEME_CYCLE_ORDER.length];
+              handleUpdateSettings({ uiTheme: nextTheme });
+            }}
             onLoadTestStreams={handleLoadTestStreams}
-            onOpenEpgTab={() => setActiveTab('epg')}
             onOpenSourcesTab={() => setActiveTab('sources')}
-            onOpenFlutterTab={() => setActiveTab('flutter')}
           />
         )}
 
         {activeTab === 'epg' && (
           <EpgGuideView
-            channels={channels}
+            channels={channels.filter((c) => {
+              const s = sources.find((src) => src.id === c.sourceId);
+              if (s?.isLocked && !unlockedSourceIds.includes(s.id)) return false;
+              if (settings.hideAdultContent) {
+                if (s && isAdultContent(s.name, '', s.url)) return false;
+                if (isAdultContent(c.name, c.group, c.url)) return false;
+              }
+              return true;
+            })}
             epgPrograms={epgPrograms}
+            epgSources={epgSources}
             defaultEpgUrl={settings.defaultEpgUrl}
             isLoadingEpg={isLoadingEpg}
-            onFetchEpgUrl={fetchEpgFromUrl}
+            onAddEpgUrl={handleAddEpgUrl}
+            onRefreshEpgSource={handleRefreshEpgSource}
+            onRefreshAllEpgSources={handleRefreshAllEpgSources}
+            onToggleEpgSource={handleToggleEpgSource}
+            onSetPrimaryEpgSource={handleSetPrimaryEpgSource}
+            onDeleteEpgSource={handleDeleteEpgSource}
             onUploadXmltvFile={async (file) => {
-              const text = await file.text();
-              setEpgPrograms(parseXmltvClient(text));
+              const buf = new Uint8Array(await file.arrayBuffer());
+              const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+              let text: string;
+              if (isGzip) {
+                if (typeof DecompressionStream === 'undefined') {
+                  throw new Error(
+                    'Vaš preglednik ne podržava lokalno raspakiravanje .xml.gz datoteka.',
+                  );
+                }
+                const decompressed = new Blob([buf])
+                  .stream()
+                  .pipeThrough(new DecompressionStream('gzip'));
+                text = await new Response(decompressed).text();
+              } else {
+                text = new TextDecoder('utf-8').decode(buf);
+              }
+              const fileEpgId = `epg_file_${Date.now()}`;
+              const label = file.name.replace(/\.(xml\.gz|xmltv|xml|gz)$/i, '') || 'Lokalni XMLTV';
+              const parsed = parseXmltvClient(text, fileEpgId, label);
+              if (parsed.length === 0) {
+                throw new Error('U XMLTV datoteci nisu pronađene aktivne emisije.');
+              }
+              setEpgSources((prev) => {
+                const hasPrimary = prev.some((s) => s.isPrimary);
+                return [
+                  ...prev,
+                  {
+                    id: fileEpgId,
+                    name: label,
+                    kind: 'file',
+                    isPrimary: !hasPrimary,
+                    enabled: true,
+                    programCount: parsed.length,
+                    lastFetchedIso: new Date().toISOString(),
+                  },
+                ];
+              });
+              upsertProgramsForEpgSource(fileEpgId, parsed);
             }}
             onTuneChannel={(ch) => {
               setActiveChannel(ch);
@@ -923,27 +2155,48 @@ function StreamVaultApp() {
         {activeTab === 'sources' && (
           <SourcesSettingsView
             sources={sources}
+            epgSources={epgSources}
             settings={settings}
+            deviceIdentity={deviceIdentity}
+            hasPlaylistPin={Boolean(playlistPinConfig)}
+            unlockedSourceIds={unlockedSourceIds}
+            webImportSession={webImportSession}
+            webImportNotice={webImportNotice}
             isRefreshing={isRefreshing}
+            isLoadingEpg={isLoadingEpg}
             lastGlobalRefreshIso={lastGlobalRefreshIso}
             onAddM3uUrl={handleAddM3uUrl}
             onUploadM3uFile={handleUploadM3uFile}
             onAddXtream={handleAddXtream}
             onAddStalker={handleAddStalker}
+            onCreateWebImportSession={createWebImportSession}
+            onPollWebImportSession={() => pollWebImportSession()}
+            onSetPlaylistPin={handleSetPlaylistPin}
+            onRemovePlaylistPin={handleRemovePlaylistPin}
+            onLockSourceWithPin={handleLockSourceWithPin}
+            onRemoveSourceLock={handleRemoveSourceLock}
+            onUnlockSourceSession={handleUnlockSourceSession}
             onRefreshSingleSource={async (sourceId) => {
               const target = sources.find((s) => s.id === sourceId);
               if (!target) return;
               setIsRefreshing(true);
               try {
-                const fresh = await refreshSingleSource(target);
+                const result = await refreshSingleSource(target);
+                loadedSourceIdsRef.current.add(sourceId);
                 setChannels((prev) => [
                   ...prev.filter((c) => c.sourceId !== sourceId),
-                  ...fresh,
+                  ...result.channels,
                 ]);
                 const updated: PlaylistSource = {
                   ...target,
-                  channelCount: fresh.length,
+                  epgUrl: result.detectedEpgUrl || target.epgUrl,
+                  channelCount: result.channels.length,
                   lastRefreshedIso: new Date().toISOString(),
+                  expDateIso: result.accountInfo?.expDateIso ?? target.expDateIso,
+                  maxConnections: result.accountInfo?.maxConnections ?? target.maxConnections,
+                  activeConnections:
+                    result.accountInfo?.activeConnections ?? target.activeConnections,
+                  accountStatus: result.accountInfo?.accountStatus ?? target.accountStatus,
                 };
                 setSources((prev) => prev.map((s) => (s.id === sourceId ? updated : s)));
                 await syncSourceToFirestore(updated);
@@ -951,7 +2204,7 @@ function StreamVaultApp() {
                 setIsRefreshing(false);
               }
             }}
-            onRefreshAllSources={handleRefreshAllSources}
+            onRefreshAllSources={() => runRefreshSources(false)}
             onToggleSourceAutoRefresh={(sourceId) => {
               setSources((prev) =>
                 prev.map((s) => {
@@ -965,6 +2218,17 @@ function StreamVaultApp() {
             onDeleteSource={async (sourceId) => {
               setSources((prev) => prev.filter((s) => s.id !== sourceId));
               setChannels((prev) => prev.filter((c) => c.sourceId !== sourceId));
+              const removedEpgIds = new Set(
+                epgSourcesRef.current
+                  .filter((e) => e.playlistSourceId === sourceId)
+                  .map((e) => e.id),
+              );
+              if (removedEpgIds.size > 0) {
+                setEpgSources((prev) => prev.filter((e) => !removedEpgIds.has(e.id)));
+                setEpgPrograms((prev) =>
+                  prev.filter((p) => !removedEpgIds.has(p.epgSourceId || '')),
+                );
+              }
               if (user) {
                 const path = `users/${user.uid}/playlists/${sourceId}`;
                 try {
@@ -974,6 +2238,11 @@ function StreamVaultApp() {
                 }
               }
             }}
+            onToggleEpgSource={handleToggleEpgSource}
+            onSetPrimaryEpgSource={handleSetPrimaryEpgSource}
+            onRefreshEpgSource={handleRefreshEpgSource}
+            onDeleteEpgSource={handleDeleteEpgSource}
+            onOpenEpgTab={() => setActiveTab('epg')}
             onUpdateSettings={handleUpdateSettings}
           />
         )}
@@ -1004,12 +2273,34 @@ function StreamVaultApp() {
               settings,
               sources,
               favorites,
-              epgSources: settings.defaultEpgUrl ? [settings.defaultEpgUrl] : [],
+              epgSources: Array.from(
+                new Set(
+                  [
+                    settings.defaultEpgUrl,
+                    ...epgSources.map((s) => s.url || ''),
+                  ].filter(Boolean),
+                ),
+              ),
             })}
             onApplyRestoredBundle={async (bundle) => {
-              if (bundle.settings) setSettings(bundle.settings);
+              if (bundle.settings) {
+                setSettings({
+                  ...DEFAULT_SETTINGS,
+                  ...bundle.settings,
+                  uiTheme: sanitizeUiTheme(bundle.settings.uiTheme),
+                });
+              }
               if (Array.isArray(bundle.sources)) setSources(bundle.sources);
               if (Array.isArray(bundle.favorites)) setFavorites(bundle.favorites);
+              if (Array.isArray(bundle.epgSources) && bundle.epgSources.length > 0) {
+                bundle.epgSources.forEach((epgUrl, idx) => {
+                  if (idx === 0) {
+                    handleAddEpgUrl(epgUrl, 'Primarni EPG').catch(() => {});
+                  } else {
+                    handleAddEpgUrl(epgUrl).catch(() => {});
+                  }
+                });
+              }
               if (user) {
                 for (const src of bundle.sources || []) {
                   await syncSourceToFirestore(src);
@@ -1054,8 +2345,6 @@ function StreamVaultApp() {
             onSetActiveDecryptionKey={setActiveDecryptionKey}
           />
         )}
-
-        {activeTab === 'flutter' && <FlutterProjectView />}
       </main>
     </div>
   );
@@ -1064,7 +2353,7 @@ function StreamVaultApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <StreamVaultApp />
+      <WizardIptvApp />
     </ErrorBoundary>
   );
 }

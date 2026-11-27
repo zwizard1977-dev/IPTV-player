@@ -1,0 +1,11 @@
+{
+  "name": "Wizard IPTV",
+  "short_name": "Wizard IPTV",
+  "description": "Wizard IPTV player za Android, Android TV, Fire TV, mobitele i tablete.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#070B12",
+  "theme_color": "#0B0F17",
+  "categories": ["entertainment", "video", "utilities"]
+}

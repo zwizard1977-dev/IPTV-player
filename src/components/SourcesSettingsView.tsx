@@ -1,30 +1,56 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
+  Calendar,
+  Check,
+  Copy,
+  ExternalLink,
   FileUp,
   FolderOpen,
+  Globe,
+  KeyRound,
   Link2,
+  Lock,
+  Palette,
   Radio,
   RefreshCw,
   Server,
+  Shield,
+  Star,
   Trash2,
+  Tv,
+  Unlock,
 } from 'lucide-react';
+import type { WebImportSessionInfo } from '../App';
 import type {
+  DecoderMode,
+  DeviceIdentity,
+  EpgSource,
   PlayerEngine,
   PlaylistSource,
   StreamFormat,
+  UiThemeId,
   UserSettings,
 } from '../types/iptv';
 
 interface SourcesSettingsViewProps {
   sources: PlaylistSource[];
+  epgSources: EpgSource[];
   settings: UserSettings;
+  deviceIdentity: DeviceIdentity;
+  hasPlaylistPin: boolean;
+  unlockedSourceIds: string[];
+  webImportSession: WebImportSessionInfo | null;
+  webImportNotice: string | null;
   isRefreshing: boolean;
+  isLoadingEpg: boolean;
   lastGlobalRefreshIso: string | null;
   onAddM3uUrl: (payload: {
     name: string;
     url: string;
     epgUrl?: string;
     autoRefresh: boolean;
+    isLocked?: boolean;
   }) => Promise<void>;
   onUploadM3uFile: (file: File, name?: string) => Promise<void>;
   onAddXtream: (payload: {
@@ -33,35 +59,148 @@ interface SourcesSettingsViewProps {
     username: string;
     password: string;
     autoRefresh: boolean;
+    isLocked?: boolean;
   }) => Promise<void>;
   onAddStalker: (payload: {
     name: string;
     portalUrl: string;
     macAddress: string;
     autoRefresh: boolean;
+    isLocked?: boolean;
   }) => Promise<void>;
+  onCreateWebImportSession: () => Promise<WebImportSessionInfo>;
+  onPollWebImportSession: () => Promise<number>;
+  onSetPlaylistPin: (newPin: string, currentPin?: string) => Promise<void>;
+  onRemovePlaylistPin: (currentPin: string) => Promise<void>;
+  onLockSourceWithPin: (sourceId: string, newPinIfNeeded?: string) => Promise<void>;
+  onRemoveSourceLock: (sourceId: string, pin: string) => Promise<void>;
+  onUnlockSourceSession: (sourceId: string, pin: string) => Promise<boolean>;
   onRefreshSingleSource: (sourceId: string) => Promise<void>;
   onRefreshAllSources: () => Promise<void>;
   onToggleSourceAutoRefresh: (sourceId: string) => void;
   onDeleteSource: (sourceId: string) => void;
+  onToggleEpgSource: (epgSourceId: string) => void;
+  onSetPrimaryEpgSource: (epgSourceId: string) => void;
+  onRefreshEpgSource: (epgSourceId: string) => Promise<void>;
+  onDeleteEpgSource: (epgSourceId: string) => void;
+  onOpenEpgTab: () => void;
   onUpdateSettings: (partial: Partial<UserSettings>) => void;
 }
 
-type SourceFormMode = 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
+type SourceFormMode = 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker' | 'web_import';
+
+type SourcePinPromptState =
+  | { sourceId: string; action: 'set_pin_and_lock' | 'remove_lock' | 'delete_locked' }
+  | null;
+
+function deriveXmlPlusPreview(portalOrM3uUrl: string, username?: string, password?: string): string | null {
+  try {
+    const parsed = new URL(portalOrM3uUrl.trim());
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    const baseDir = pathname.replace(/\/(?:get\.php|player_api\.php|xmltv\.php|playlist\.m3u8?)$/i, '');
+    const baseUrl = `${parsed.origin}${baseDir}`.replace(/\/+$/, '');
+    const u = (username || parsed.searchParams.get('username') || '').trim();
+    const p = (password || parsed.searchParams.get('password') || '').trim();
+    if (!u || !p) return null;
+    return `${baseUrl}/xmltv.php?username=${encodeURIComponent(u)}&password=${encodeURIComponent(p)}&type=xml_plus`;
+  } catch {
+    return null;
+  }
+}
+
+function formatExpiryMeta(expDateIso?: string): { text: string; tone: 'ok' | 'warn' | 'expired' | 'muted' } {
+  if (!expDateIso) return { text: 'Vrijedi do: Nije navedeno', tone: 'muted' };
+  if (expDateIso === 'unlimited') return { text: 'Vrijedi do: Neograničeno', tone: 'ok' };
+  const ms = Date.parse(expDateIso);
+  if (Number.isNaN(ms)) return { text: 'Vrijedi do: Nije navedeno', tone: 'muted' };
+  const dateLabel = new Date(ms).toLocaleDateString('hr-HR');
+  const diffDays = (ms - Date.now()) / (1000 * 60 * 60 * 24);
+  if (diffDays < 0) return { text: `Isteklo: ${dateLabel}`, tone: 'expired' };
+  if (diffDays <= 7) return { text: `Vrijedi do: ${dateLabel}`, tone: 'warn' };
+  return { text: `Vrijedi do: ${dateLabel}`, tone: 'ok' };
+}
+
+const UI_THEME_OPTIONS: Array<{
+  id: UiThemeId;
+  label: string;
+  desc: string;
+  bgHex: string;
+  surfaceHex: string;
+  accentHex: string;
+}> = [
+  {
+    id: 'dark_studio',
+    label: 'Tamni Studio',
+    desc: 'Klasična tamna plava',
+    bgHex: '#070B12',
+    surfaceHex: '#121824',
+    accentHex: '#2563EB',
+  },
+  {
+    id: 'oled_cinema',
+    label: 'OLED Kino',
+    desc: 'Čista crna i jantarna',
+    bgHex: '#000000',
+    surfaceHex: '#0A0D12',
+    accentHex: '#D97706',
+  },
+  {
+    id: 'emerald_tv',
+    label: 'Smaragdna TV',
+    desc: 'Duboka zelena za TV',
+    bgHex: '#050F0C',
+    surfaceHex: '#0C1B17',
+    accentHex: '#059669',
+  },
+];
+
+function formatConnectionsMeta(src: PlaylistSource): string {
+  if (typeof src.maxConnections === 'number') {
+    const base =
+      src.maxConnections === 0
+        ? 'Korisnika: Neograničeno'
+        : `Maks. korisnika: ${src.maxConnections}`;
+    if (typeof src.activeConnections === 'number') {
+      return `${base} (aktivno: ${src.activeConnections})`;
+    }
+    return base;
+  }
+  if (src.sourceType === 'stalker') return 'Maks. korisnika: 1 (MAC)';
+  return 'Maks. korisnika: Nije navedeno';
+}
 
 export function SourcesSettingsView({
   sources,
+  epgSources,
   settings,
+  deviceIdentity,
+  hasPlaylistPin,
+  unlockedSourceIds,
+  webImportSession,
+  webImportNotice,
   isRefreshing,
+  isLoadingEpg,
   lastGlobalRefreshIso,
   onAddM3uUrl,
   onUploadM3uFile,
   onAddXtream,
   onAddStalker,
+  onCreateWebImportSession,
+  onPollWebImportSession,
+  onSetPlaylistPin,
+  onRemovePlaylistPin,
+  onLockSourceWithPin,
+  onRemoveSourceLock,
+  onUnlockSourceSession,
   onRefreshSingleSource,
   onRefreshAllSources,
   onToggleSourceAutoRefresh,
   onDeleteSource,
+  onToggleEpgSource,
+  onSetPrimaryEpgSource,
+  onRefreshEpgSource,
+  onDeleteEpgSource,
+  onOpenEpgTab,
   onUpdateSettings,
 }: SourcesSettingsViewProps) {
   const [mode, setMode] = useState<SourceFormMode>('m3u_url');
@@ -73,6 +212,7 @@ export function SourcesSettingsView({
   const [m3uUrl, setM3uUrl] = useState('');
   const [m3uEpgUrl, setM3uEpgUrl] = useState('');
   const [m3uAutoRefresh, setM3uAutoRefresh] = useState(true);
+  const [m3uLockWithPin, setM3uLockWithPin] = useState(false);
 
   // Local M3U File form
   const [localName, setLocalName] = useState('');
@@ -83,12 +223,85 @@ export function SourcesSettingsView({
   const [xtUser, setXtUser] = useState('');
   const [xtPass, setXtPass] = useState('');
   const [xtAutoRefresh, setXtAutoRefresh] = useState(true);
+  const [xtLockWithPin, setXtLockWithPin] = useState(false);
 
   // Stalker form
   const [stName, setStName] = useState('');
   const [stPortal, setStPortal] = useState('');
-  const [stMac, setStMac] = useState('00:1A:79:00:00:01');
+  const [stMac, setStMac] = useState(deviceIdentity.macAddress || '00:1A:79:00:00:01');
   const [stAutoRefresh, setStAutoRefresh] = useState(true);
+  const [stLockWithPin, setStLockWithPin] = useState(false);
+
+  // Web Import state
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [creatingWebSession, setCreatingWebSession] = useState(false);
+  const [pollingWebSession, setPollingWebSession] = useState(false);
+  const [copiedField, setCopiedField] = useState<'link' | 'mac' | 'key' | null>(null);
+  const [webSessionErr, setWebSessionErr] = useState<string | null>(null);
+
+  // Playlist PIN setup/change state
+  const [pinCurrentInput, setPinCurrentInput] = useState('');
+  const [pinNewInput, setPinNewInput] = useState('');
+  const [pinConfirmInput, setPinConfirmInput] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinFeedback, setPinFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Per-source inline PIN prompt
+  const [sourcePinPrompt, setSourcePinPrompt] = useState<SourcePinPromptState>(null);
+  const [sourcePinValue, setSourcePinValue] = useState('');
+  const [sourcePinError, setSourcePinError] = useState<string | null>(null);
+  const [sourcePinBusy, setSourcePinBusy] = useState(false);
+
+  const webImportBaseUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/web-unos` : '/web-unos';
+  const webImportUrl = `${webImportBaseUrl}?mac=${encodeURIComponent(
+    deviceIdentity.macAddress,
+  )}&key=${encodeURIComponent(deviceIdentity.deviceKey)}`;
+
+  const handleCopyField = (field: 'link' | 'mac' | 'key', value: string) => {
+    navigator.clipboard
+      ?.writeText(value)
+      .then(() => {
+        setCopiedField(field);
+        window.setTimeout(() => setCopiedField(null), 2000);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (mode !== 'web_import' || webImportSession || creatingWebSession) return;
+    setCreatingWebSession(true);
+    setWebSessionErr(null);
+    onCreateWebImportSession()
+      .catch((err) => {
+        setWebSessionErr(
+          err instanceof Error ? err.message : 'Kreiranje web sučelja nije uspjelo.',
+        );
+      })
+      .finally(() => setCreatingWebSession(false));
+  }, [creatingWebSession, mode, onCreateWebImportSession, webImportSession]);
+
+  useEffect(() => {
+    if (!webImportUrl) {
+      setQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(webImportUrl, {
+      width: 200,
+      margin: 2,
+      color: { dark: '#F8FAFC', light: '#0B0F17' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [webImportUrl]);
 
   const handleM3uSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,10 +313,12 @@ export function SourcesSettingsView({
         url: m3uUrl.trim(),
         epgUrl: m3uEpgUrl.trim() || undefined,
         autoRefresh: m3uAutoRefresh,
+        isLocked: hasPlaylistPin && m3uLockWithPin,
       });
       setM3uName('');
       setM3uUrl('');
       setM3uEpgUrl('');
+      setM3uLockWithPin(false);
       setFeedback({ type: 'ok', text: 'M3U lista uspješno dodana i učitana.' });
     } catch (err) {
       setFeedback({
@@ -126,11 +341,13 @@ export function SourcesSettingsView({
         username: xtUser.trim(),
         password: xtPass.trim(),
         autoRefresh: xtAutoRefresh,
+        isLocked: hasPlaylistPin && xtLockWithPin,
       });
       setXtName('');
       setXtServer('');
       setXtUser('');
       setXtPass('');
+      setXtLockWithPin(false);
       setFeedback({ type: 'ok', text: 'Xtream Codes račun uspješno spojen.' });
     } catch (err) {
       setFeedback({
@@ -152,9 +369,11 @@ export function SourcesSettingsView({
         portalUrl: stPortal.trim(),
         macAddress: stMac.trim(),
         autoRefresh: stAutoRefresh,
+        isLocked: hasPlaylistPin && stLockWithPin,
       });
       setStName('');
       setStPortal('');
+      setStLockWithPin(false);
       setFeedback({ type: 'ok', text: 'Stalker Portal i MAC adresa uspješno spremljeni.' });
     } catch (err) {
       setFeedback({
@@ -166,27 +385,119 @@ export function SourcesSettingsView({
     }
   };
 
+  const handlePinSaveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinFeedback(null);
+    const trimmedNew = pinNewInput.trim();
+    if (trimmedNew.length < 4) {
+      setPinFeedback({ type: 'err', text: 'PIN mora imati najmanje 4 znaka.' });
+      return;
+    }
+    if (trimmedNew !== pinConfirmInput.trim()) {
+      setPinFeedback({ type: 'err', text: 'Novi PIN i potvrda PIN-a se ne podudaraju.' });
+      return;
+    }
+    setPinBusy(true);
+    try {
+      await onSetPlaylistPin(trimmedNew, hasPlaylistPin ? pinCurrentInput.trim() : undefined);
+      setPinCurrentInput('');
+      setPinNewInput('');
+      setPinConfirmInput('');
+      setPinFeedback({
+        type: 'ok',
+        text: hasPlaylistPin ? 'PIN za liste uspješno ažuriran.' : 'PIN za zaključavanje listi postavljen.',
+      });
+    } catch (err) {
+      setPinFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Spremanje PIN-a nije uspjelo.',
+      });
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handlePinRemove = async () => {
+    setPinFeedback(null);
+    if (!pinCurrentInput.trim()) {
+      setPinFeedback({ type: 'err', text: 'Unesite trenutni PIN kako biste ga uklonili.' });
+      return;
+    }
+    setPinBusy(true);
+    try {
+      await onRemovePlaylistPin(pinCurrentInput.trim());
+      setPinCurrentInput('');
+      setPinNewInput('');
+      setPinConfirmInput('');
+      setPinFeedback({
+        type: 'ok',
+        text: 'PIN zaštita je uklonjena i sve liste su otključane.',
+      });
+    } catch (err) {
+      setPinFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Uklanjanje PIN-a nije uspjelo.',
+      });
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleSourcePinConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sourcePinPrompt) return;
+    setSourcePinError(null);
+    const pin = sourcePinValue.trim();
+    if (!pin) {
+      setSourcePinError('Unesite PIN.');
+      return;
+    }
+    setSourcePinBusy(true);
+    try {
+      if (sourcePinPrompt.action === 'set_pin_and_lock') {
+        await onLockSourceWithPin(sourcePinPrompt.sourceId, pin);
+      } else if (sourcePinPrompt.action === 'remove_lock') {
+        await onRemoveSourceLock(sourcePinPrompt.sourceId, pin);
+      } else if (sourcePinPrompt.action === 'delete_locked') {
+        const ok = await onUnlockSourceSession(sourcePinPrompt.sourceId, pin);
+        if (!ok) {
+          setSourcePinError('Neispravan PIN.');
+          return;
+        }
+        onDeleteSource(sourcePinPrompt.sourceId);
+      }
+      setSourcePinPrompt(null);
+      setSourcePinValue('');
+    } catch (err) {
+      setSourcePinError(
+        err instanceof Error ? err.message : 'Provjera PIN-a nije uspjela.',
+      );
+    } finally {
+      setSourcePinBusy(false);
+    }
+  };
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
       {/* Left: Add Source Forms */}
-      <div className="lg:col-span-7 bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-5">
+      <div className="lg:col-span-7 sv-surface border sv-border rounded-xl p-4 sm:p-6 space-y-5">
         <div className="space-y-1">
-          <h2 className="text-base font-semibold text-slate-100">
-            Dodaj vlastiti IPTV izvor (Player Only)
+          <h2 className="text-base font-semibold sv-text">
+            Dodaj vlastiti IPTV izvor
           </h2>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Ovo je isključivo player bez ugrađenih kanala: unesite svoj Xtream Codes login, M3U listu (URL ili lokalnu datoteku) ili Stalker/Ministra portal.
+          <p className="text-xs sv-text-muted leading-relaxed">
+            Unesite vlastiti Xtream Codes login, M3U listu, Stalker/Ministra portal ili pošaljite podatke s mobitela putem MAC adrese i posebnog ključa.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+        <div className="flex items-center gap-1.5 p-1 sv-surface-alt border sv-border rounded-lg overflow-x-auto scrollbar-none sm:flex-wrap">
           <button
             type="button"
             onClick={() => setMode('m3u_url')}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-2 px-3 py-2 min-h-[40px] text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
               mode === 'm3u_url'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'sv-accent-bg'
+                : 'sv-text-muted sv-hover'
             }`}
           >
             <Link2 className="w-3.5 h-3.5" />
@@ -197,8 +508,8 @@ export function SourcesSettingsView({
             onClick={() => setMode('m3u_file')}
             className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
               mode === 'm3u_file'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'sv-accent-bg'
+                : 'sv-text-muted sv-hover'
             }`}
           >
             <FolderOpen className="w-3.5 h-3.5" />
@@ -209,8 +520,8 @@ export function SourcesSettingsView({
             onClick={() => setMode('xtream')}
             className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
               mode === 'xtream'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'sv-accent-bg'
+                : 'sv-text-muted sv-hover'
             }`}
           >
             <Server className="w-3.5 h-3.5" />
@@ -221,12 +532,24 @@ export function SourcesSettingsView({
             onClick={() => setMode('stalker')}
             className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
               mode === 'stalker'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'sv-accent-bg'
+                : 'sv-text-muted sv-hover'
             }`}
           >
             <Radio className="w-3.5 h-3.5" />
             Stalker / Ministra
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('web_import')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              mode === 'web_import'
+                ? 'sv-accent-bg'
+                : 'sv-text-muted sv-hover'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Web sučelje
           </button>
         </div>
 
@@ -234,17 +557,17 @@ export function SourcesSettingsView({
           <form onSubmit={handleM3uSubmit} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Naziv liste</label>
+                <label className="block text-xs font-medium sv-text-secondary">Naziv liste</label>
                 <input
                   type="text"
                   value={m3uName}
                   onChange={(e) => setM3uName(e.target.value)}
                   placeholder="Npr. Domaći TV Box kanali"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
+                <label className="block text-xs font-medium sv-text-secondary">
                   EPG XMLTV URL (opcionalno)
                 </label>
                 <input
@@ -252,37 +575,62 @@ export function SourcesSettingsView({
                   value={m3uEpgUrl}
                   onChange={(e) => setM3uEpgUrl(e.target.value)}
                   placeholder="https://primjer.hr/epg.xml"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
                 />
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">M3U / M3U8 URL adresa</label>
+              <label className="block text-xs font-medium sv-text-secondary">M3U / M3U8 URL adresa</label>
               <input
                 type="url"
                 required
                 value={m3uUrl}
                 onChange={(e) => setM3uUrl(e.target.value)}
-                placeholder="https://server.primjer.hr/playlist.m3u8"
-                className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                placeholder="https://server.primjer.hr/get.php?username=xxx&password=xxx&type=m3u_plus"
+                className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
               />
+              {!m3uEpgUrl.trim() && deriveXmlPlusPreview(m3uUrl) && (
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-300/90 font-mono break-all">
+                  Automatski xml_plus EPG: {deriveXmlPlusPreview(m3uUrl)}
+                </p>
+              )}
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={m3uAutoRefresh}
-                onChange={(e) => setM3uAutoRefresh(e.target.checked)}
-                className="rounded border-slate-700 bg-[#0B0F17] text-blue-600"
-              />
-              Automatski osvježi ovu listu pri pokretanju aplikacije
-            </label>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-xs sv-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={m3uAutoRefresh}
+                  onChange={(e) => setM3uAutoRefresh(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                Automatski osvježi ovu listu pri pokretanju aplikacije
+              </label>
+
+              <label
+                className={`flex items-center gap-2.5 text-xs ${
+                  hasPlaylistPin ? 'sv-text-secondary cursor-pointer' : 'sv-text-muted cursor-not-allowed'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  disabled={!hasPlaylistPin}
+                  checked={hasPlaylistPin && m3uLockWithPin}
+                  onChange={(e) => setM3uLockWithPin(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                <span>
+                  Zaključaj ovu listu PIN-om nakon učitavanja
+                  {!hasPlaylistPin && ' (prvo postavite PIN s desne strane)'}
+                </span>
+              </label>
+            </div>
 
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="px-4 py-2 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               {submitting ? 'Spajanje...' : 'Učitaj i spremi M3U URL'}
             </button>
@@ -292,7 +640,7 @@ export function SourcesSettingsView({
         {mode === 'm3u_file' && (
           <div className="space-y-4">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">
+              <label className="block text-xs font-medium sv-text-secondary">
                 Naziv lokalne liste (opcionalno)
               </label>
               <input
@@ -300,17 +648,17 @@ export function SourcesSettingsView({
                 value={localName}
                 onChange={(e) => setLocalName(e.target.value)}
                 placeholder="Npr. USB Stick Lista"
-                className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
               />
             </div>
 
-            <label className="flex flex-col items-center justify-center gap-2.5 border border-dashed border-slate-700 hover:border-blue-500 rounded-xl p-8 bg-[#0B0F17] cursor-pointer transition-colors text-center">
-              <FileUp className="w-6 h-6 text-blue-400" />
+            <label className="flex flex-col items-center justify-center gap-2.5 border border-dashed sv-border hover:border-blue-500 rounded-xl p-8 sv-surface-alt cursor-pointer transition-colors text-center">
+              <FileUp className="w-6 h-6 sv-accent-text" />
               <div className="space-y-1">
-                <span className="block text-sm font-medium text-slate-200">
+                <span className="block text-sm font-medium sv-text">
                   Odaberi .m3u ili .m3u8 datoteku s TV Boxa ili USB-a
                 </span>
-                <span className="block text-xs text-slate-400">
+                <span className="block text-xs sv-text-muted">
                   Datoteka se parsira lokalno bez slanja sadržaja na vanjski poslužitelj
                 </span>
               </div>
@@ -351,17 +699,17 @@ export function SourcesSettingsView({
           <form onSubmit={handleXtreamSubmit} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Naziv profila</label>
+                <label className="block text-xs font-medium sv-text-secondary">Naziv profila</label>
                 <input
                   type="text"
                   value={xtName}
                   onChange={(e) => setXtName(e.target.value)}
                   placeholder="Npr. Xtream Glavni"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
+                <label className="block text-xs font-medium sv-text-secondary">
                   Poslužitelj (URL za player_api.php)
                 </label>
                 <input
@@ -370,47 +718,73 @@ export function SourcesSettingsView({
                   value={xtServer}
                   onChange={(e) => setXtServer(e.target.value)}
                   placeholder="http://xtream.primjer.hr:8080"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Korisničko ime</label>
+                <label className="block text-xs font-medium sv-text-secondary">Korisničko ime</label>
                 <input
                   type="text"
                   required
                   value={xtUser}
                   onChange={(e) => setXtUser(e.target.value)}
                   placeholder="korisnik"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Lozinka</label>
+                <label className="block text-xs font-medium sv-text-secondary">Lozinka</label>
                 <input
                   type="password"
                   required
                   value={xtPass}
                   onChange={(e) => setXtPass(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
                 />
               </div>
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={xtAutoRefresh}
-                onChange={(e) => setXtAutoRefresh(e.target.checked)}
-                className="rounded border-slate-700 bg-[#0B0F17] text-blue-600"
-              />
-              Automatski osvježi putem player_api.php pri ulasku u aplikaciju
-            </label>
+            {deriveXmlPlusPreview(xtServer, xtUser, xtPass) && (
+              <p className="text-[11px] text-emerald-600 dark:text-emerald-300/90 font-mono break-all">
+                Automatski xml_plus EPG: {deriveXmlPlusPreview(xtServer, xtUser, xtPass)}
+              </p>
+            )}
+
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-xs sv-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={xtAutoRefresh}
+                  onChange={(e) => setXtAutoRefresh(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                Automatski osvježi putem player_api.php pri ulasku u aplikaciju
+              </label>
+
+              <label
+                className={`flex items-center gap-2.5 text-xs ${
+                  hasPlaylistPin ? 'sv-text-secondary cursor-pointer' : 'sv-text-muted cursor-not-allowed'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  disabled={!hasPlaylistPin}
+                  checked={hasPlaylistPin && xtLockWithPin}
+                  onChange={(e) => setXtLockWithPin(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                <span>
+                  Zaključaj ovaj Xtream račun PIN-om nakon učitavanja
+                  {!hasPlaylistPin && ' (prvo postavite PIN s desne strane)'}
+                </span>
+              </label>
+            </div>
 
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="px-4 py-2 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               {submitting ? 'Autentifikacija...' : 'Spoji Xtream Codes API'}
             </button>
@@ -421,17 +795,17 @@ export function SourcesSettingsView({
           <form onSubmit={handleStalkerSubmit} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Naziv portala</label>
+                <label className="block text-xs font-medium sv-text-secondary">Naziv portala</label>
                 <input
                   type="text"
                   value={stName}
                   onChange={(e) => setStName(e.target.value)}
                   placeholder="Npr. MAG TV Box Portal"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
+                <label className="block text-xs font-medium sv-text-secondary">
                   MAC adresa uređaja
                 </label>
                 <input
@@ -440,13 +814,13 @@ export function SourcesSettingsView({
                   value={stMac}
                   onChange={(e) => setStMac(e.target.value)}
                   placeholder="00:1A:79:XX:XX:XX"
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none uppercase"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none uppercase"
                 />
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">
+              <label className="block text-xs font-medium sv-text-secondary">
                 Stalker / Ministra Portal URL (portal.php)
               </label>
               <input
@@ -455,36 +829,195 @@ export function SourcesSettingsView({
                 value={stPortal}
                 onChange={(e) => setStPortal(e.target.value)}
                 placeholder="http://portal.primjer.hr/stalker_portal/c/portal.php"
-                className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
               />
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={stAutoRefresh}
-                onChange={(e) => setStAutoRefresh(e.target.checked)}
-                className="rounded border-slate-700 bg-[#0B0F17] text-blue-600"
-              />
-              Automatski osvježi Stalker/Ministra kanale pri ulasku u aplikaciju
-            </label>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-xs sv-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stAutoRefresh}
+                  onChange={(e) => setStAutoRefresh(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                Automatski osvježi Stalker/Ministra kanale pri ulasku u aplikaciju
+              </label>
+
+              <label
+                className={`flex items-center gap-2.5 text-xs ${
+                  hasPlaylistPin ? 'sv-text-secondary cursor-pointer' : 'sv-text-muted cursor-not-allowed'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  disabled={!hasPlaylistPin}
+                  checked={hasPlaylistPin && stLockWithPin}
+                  onChange={(e) => setStLockWithPin(e.target.checked)}
+                  className="rounded border-slate-400 dark:border-slate-700 sv-surface-alt text-blue-600"
+                />
+                <span>
+                  Zaključaj ovaj Stalker portal PIN-om nakon spajanja
+                  {!hasPlaylistPin && ' (prvo postavite PIN s desne strane)'}
+                </span>
+              </label>
+            </div>
 
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="px-4 py-2 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               {submitting ? 'Handshake...' : 'Spoji Stalker / Ministra Portal'}
             </button>
           </form>
         )}
 
+        {mode === 'web_import' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-xl sv-surface-alt border sv-border space-y-4">
+              <div className="flex flex-col sm:flex-row gap-5 items-center sm:items-start">
+                <div className="w-[172px] h-[172px] rounded-xl bg-[#0B0F17] border sv-border flex items-center justify-center shrink-0 overflow-hidden">
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt="QR kod za web sučelje"
+                      className="w-full h-full object-contain p-1.5"
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400 px-4 text-center">
+                      {creatingWebSession ? 'Generiranje QR koda...' : 'QR kod nije dostupan'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex-1 min-w-0 w-full space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
+                      <div className="text-[11px] font-medium sv-text-muted">
+                        MAC adresa ovog uređaja
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="text-sm sm:text-base font-bold font-mono sv-accent-text tracking-wide">
+                          {deviceIdentity.macAddress}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyField('mac', deviceIdentity.macAddress)}
+                          aria-label="Kopiraj MAC adresu"
+                          className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
+                        >
+                          {copiedField === 'mac' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
+                      <div className="text-[11px] font-medium sv-text-muted">
+                        Posebni ključ uređaja
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="text-sm sm:text-base font-bold font-mono sv-text tracking-[0.18em]">
+                          {deviceIdentity.deviceKey}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyField('key', deviceIdentity.deviceKey)}
+                          aria-label="Kopiraj posebni ključ"
+                          className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
+                        >
+                          {copiedField === 'key' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-xs sv-text-secondary leading-relaxed">
+                    Ova nasumična MAC adresa i posebni ključ vezani su isključivo uz ovu instalaciju (na drugom uređaju automatski se dodjeljuju novi MAC i ključ). Skenirajte QR kod ili otvorite web sučelje, unesite MAC i ključ te pošaljite M3U, Xtream ili Stalker listu izravno u Wizard IPTV.
+                  </p>
+
+                  <div className="text-[11px] font-mono sv-text-muted sv-surface border sv-border rounded-lg px-3 py-2 break-all">
+                    {webImportBaseUrl}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={webImportUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Otvori web sučelje
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCopyField('link', webImportUrl)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {copiedField === 'link' ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          Kopirano
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          Kopiraj link
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!webImportSession || pollingWebSession}
+                      onClick={() => {
+                        setPollingWebSession(true);
+                        onPollWebImportSession()
+                          .catch(() => {})
+                          .finally(() => setPollingWebSession(false));
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${pollingWebSession ? 'animate-spin' : ''}`}
+                      />
+                      Provjeri pristigle liste
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {webSessionErr && (
+              <div className="text-xs px-3.5 py-2.5 rounded-lg border bg-red-500/10 border-red-500/40 text-red-300">
+                {webSessionErr}
+              </div>
+            )}
+
+            {webImportNotice && (
+              <div className="text-xs px-3.5 py-2.5 rounded-lg border bg-emerald-500/10 border-emerald-500/40 text-emerald-300">
+                {webImportNotice}
+              </div>
+            )}
+          </div>
+        )}
+
         {feedback && (
           <div
             className={`text-xs px-3.5 py-2.5 rounded-lg border ${
               feedback.type === 'ok'
-                ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
-                : 'bg-red-950/40 border-red-800 text-red-300'
+                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                : 'bg-red-500/10 border-red-500/40 text-red-300'
             }`}
           >
             {feedback.text}
@@ -492,25 +1025,76 @@ export function SourcesSettingsView({
         )}
       </div>
 
-      {/* Right: Refresh & Player Preferences + Saved Sources */}
-      <div className="lg:col-span-5 space-y-6">
-        <div className="bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-4">
+      {/* Right: Theme Switcher + Refresh & Player Preferences + PIN Lock + Saved Sources */}
+      <div className="lg:col-span-5 space-y-5 sm:space-y-6">
+        {/* UI Appearance & Theme Switcher */}
+        <div className="sv-surface border sv-border rounded-xl p-4 sm:p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Palette className="w-4 h-4 sv-accent-text" />
+              <h2 className="text-base font-semibold sv-text">
+                Izgled sučelja i tema
+              </h2>
+            </div>
+            <span className="text-xs sv-text-muted">3 teme</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {UI_THEME_OPTIONS.map((themeOpt) => {
+              const isSelected = settings.uiTheme === themeOpt.id;
+              return (
+                <button
+                  key={themeOpt.id}
+                  type="button"
+                  onClick={() => onUpdateSettings({ uiTheme: themeOpt.id })}
+                  className={`p-3 rounded-lg border text-left transition-all ${
+                    isSelected
+                      ? 'sv-accent-soft border-blue-500 ring-1 ring-blue-500/50'
+                      : 'sv-surface-alt sv-border sv-hover'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-1">
+                      <span
+                        className="w-4 h-4 rounded-sm border border-slate-500/40"
+                        style={{ backgroundColor: themeOpt.bgHex }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-sm border border-slate-500/40"
+                        style={{ backgroundColor: themeOpt.surfaceHex }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-sm"
+                        style={{ backgroundColor: themeOpt.accentHex }}
+                      />
+                    </div>
+                    {isSelected && <Check className="w-3.5 h-3.5 sv-accent-text shrink-0" />}
+                  </div>
+                  <div className="text-xs font-semibold sv-text">{themeOpt.label}</div>
+                  <div className="text-[11px] sv-text-muted">{themeOpt.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="sv-surface border sv-border rounded-xl p-4 sm:p-6 space-y-4">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="text-base font-semibold text-slate-100">
+            <h2 className="text-base font-semibold sv-text">
               Postavke ažuriranja i playera
             </h2>
             <button
               type="button"
               disabled={isRefreshing}
               onClick={onRefreshAllSources}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               {isRefreshing ? 'Osvježavanje...' : 'Ručno osvježi sve'}
             </button>
           </div>
 
-          <div className="space-y-3 pt-2 border-t border-slate-800/80">
+          <div className="space-y-3 pt-2 border-t sv-border">
             <label className="flex items-start gap-3 cursor-pointer">
               <input
                 type="checkbox"
@@ -518,21 +1102,79 @@ export function SourcesSettingsView({
                 onChange={(e) =>
                   onUpdateSettings({ autoRefreshOnStart: e.target.checked })
                 }
-                className="mt-0.5 rounded border-slate-700 bg-[#0B0F17] text-blue-600"
+                className="mt-0.5 rounded border-slate-700 sv-surface-alt text-blue-600"
               />
               <div className="space-y-0.5">
-                <span className="block text-sm font-medium text-slate-200">
-                  Automatsko ažuriranje pri ulasku u aplikaciju
+                <span className="block text-sm font-medium sv-text">
+                  Automatsko ažuriranje pri pokretanju aplikacije
                 </span>
-                <span className="block text-xs text-slate-400">
-                  Osvježava sve URL liste i XMLTV vodič prilikom svakog pokretanja i povratka u aplikaciju.
+                <span className="block text-xs sv-text-muted">
+                  Jednom osvježava aktivne URL liste i XMLTV vodič pri pokretanju (ako su stariji od 15 min).
+                </span>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.hideAdultContent}
+                onChange={(e) =>
+                  onUpdateSettings({ hideAdultContent: e.target.checked })
+                }
+                className="mt-0.5 rounded border-slate-700 sv-surface-alt text-blue-600"
+              />
+              <div className="space-y-0.5">
+                <span className="block text-sm font-medium sv-text">
+                  Sakrij Adult / XXX liste, kategorije i kanale (18+)
+                </span>
+                <span className="block text-xs sv-text-muted">
+                  Uklanja Adult, XXX, 18+ i erotske kanale, grupe i VOD/serije iz prikaza i EPG vodiča.
+                </span>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.prefer4k}
+                onChange={(e) =>
+                  onUpdateSettings({ prefer4k: e.target.checked })
+                }
+                className="mt-0.5 rounded border-slate-700 sv-surface-alt text-blue-600"
+              />
+              <div className="space-y-0.5">
+                <span className="block text-sm font-medium sv-text">
+                  Podrška za 4K UHD (2160p) i HEVC dekodiranje
+                </span>
+                <span className="block text-xs sv-text-muted">
+                  Onemogućuje spuštanje rezolucije na veličinu prozora, povećava HLS/DASH/TS buffer i daje prednost 4K kanalima.
+                </span>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.tvRemoteMode}
+                onChange={(e) =>
+                  onUpdateSettings({ tvRemoteMode: e.target.checked })
+                }
+                className="mt-0.5 rounded border-slate-700 sv-surface-alt text-blue-600"
+              />
+              <div className="space-y-0.5">
+                <span className="inline-flex items-center gap-1.5 text-sm font-medium sv-text">
+                  <Tv className="w-3.5 h-3.5 sv-accent-text" />
+                  Android TV / Fire TV daljinski način (D-Pad)
+                </span>
+                <span className="block text-xs sv-text-muted">
+                  Naglašeni obrub fokusa za daljinski upravljač, OK za cijeli zaslon te strelice gore/dolje za prebacivanje kanala.
                 </span>
               </div>
             </label>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
+                <label className="block text-xs font-medium sv-text-secondary">
                   Preferirani format toka
                 </label>
                 <select
@@ -540,47 +1182,69 @@ export function SourcesSettingsView({
                   onChange={(e) =>
                     onUpdateSettings({ preferredFormat: e.target.value as StreamFormat })
                   }
-                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 >
-                  <option value="auto">Automatski (.m3u8 / .ts / .mp4)</option>
+                  <option value="auto">Automatski (.m3u8 / .ts / .mpd / RTSP)</option>
                   <option value="m3u8">HLS (.m3u8)</option>
                   <option value="ts">MPEG-TS (.ts)</option>
+                  <option value="dash">MPEG-DASH (.mpd)</option>
+                  <option value="rtsp">RTSP (rtsp://)</option>
                   <option value="mp4">MP4 (.mp4)</option>
                   <option value="mkv">Matroska (.mkv)</option>
                 </select>
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
-                  Playback Engine (3 opcije)
+                <label className="block text-xs font-medium sv-text-secondary">
+                  Playback Engine (Media3 / libmpv / VLC)
                 </label>
                 <select
                   value={settings.playerEngine}
                   onChange={(e) =>
                     onUpdateSettings({ playerEngine: e.target.value as PlayerEngine })
                   }
-                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  className="w-full sv-surface-alt border sv-border rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 >
                   <option value="media3_exoplayer">
-                    ExoPlayer (Media3) — Trenutni Live TV
+                    Media3 (ExoPlayer) — HLS, DASH & RTSP
                   </option>
                   <option value="media_kit">
-                    libmpv (FFmpeg) — Najšira kompatibilnost
+                    libmpv (FFmpeg) — .ts, .mkv & 4K HEVC
                   </option>
                   <option value="vlc">
-                    VLC Player (libVLC) — Eksterni i Android TV
+                    VLC Player (libVLC) — Fire TV & Android TV
                   </option>
                 </select>
               </div>
 
               <div className="space-y-1.5 sm:col-span-2">
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  <span className="text-slate-200 font-medium">ExoPlayer (Media3)</span> pruža gotovo trenutačno prebacivanje Live TV kanala, <span className="text-slate-200 font-medium">libmpv (FFmpeg / media_kit)</span> osigurava najširu podršku za .mkv, .ts i HEVC, dok <span className="text-slate-200 font-medium">VLC Player (libVLC)</span> nudi izravno pokretanje i .m3u izvoz za VLC desktop/TV Box player.
+                <label className="block text-xs font-medium sv-text-secondary">
+                  Dekoder videa (HW / HW+ / SW)
+                </label>
+                <select
+                  value={settings.decoderMode}
+                  onChange={(e) =>
+                    onUpdateSettings({ decoderMode: e.target.value as DecoderMode })
+                  }
+                  className="w-full sv-surface-alt border sv-border rounded-lg px-3 py-2 text-sm sv-text outline-none"
+                >
+                  <option value="auto">Automatski (Preporučeno · HW kada je dostupan)</option>
+                  <option value="hw">Hardware (HW) — MediaCodec / GPU niska potrošnja</option>
+                  <option value="hw_plus">
+                    Hardware+ (HW+) — Prošireni 4K HEVC / .ts / RTSP passthrough
+                  </option>
+                  <option value="sw">Software (SW) — FFmpeg CPU fallback za starije uređaje</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5 sm:col-span-2">
+                <p className="text-[11px] sv-text-muted leading-relaxed">
+                  <span className="sv-text-secondary font-medium">Media3 (ExoPlayer)</span> podržava HLS, MPEG-DASH (.mpd) i RTSP uz hardversko <span className="sv-text-secondary font-medium">HW / HW+</span> dekodiranje, dok <span className="sv-text-secondary font-medium">MPEG-TS (.ts)</span> i <span className="sv-text-secondary font-medium">4K UHD</span> rade na Android mobitelima, tabletima, Android TV-u i Fire TV uređajima.
                 </p>
               </div>
 
               <div className="space-y-1.5 sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-300">
+                <label className="block text-xs font-medium sv-text-secondary">
                   Naziv ovog uređaja
                 </label>
                 <input
@@ -589,20 +1253,14 @@ export function SourcesSettingsView({
                   onChange={(e) =>
                     onUpdateSettings({ activeDeviceName: e.target.value })
                   }
-                  placeholder="Npr. Dnevni TV Box"
-                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                  placeholder="Npr. Fire TV Stick 4K / Dnevni TV Box"
+                  className="w-full sv-surface-alt border sv-border rounded-lg px-3 py-2 text-sm sv-text outline-none"
                 />
               </div>
             </div>
 
-            {(settings.preferredFormat === 'ts' || settings.preferredFormat === 'mkv') && (
-              <p className="text-xs text-amber-300/90 leading-relaxed">
-                Format ili stream nije dostupan u pregledniku (za .mkv / .ts preporučujemo izvoz u Flutter media_kit player).
-              </p>
-            )}
-
             {lastGlobalRefreshIso && (
-              <p className="text-xs text-slate-400 tabular-nums pt-1">
+              <p className="text-xs sv-text-muted tabular-nums pt-1">
                 Zadnje osvježavanje:{' '}
                 {new Date(lastGlobalRefreshIso).toLocaleString('hr-HR')}
               </p>
@@ -610,67 +1268,426 @@ export function SourcesSettingsView({
           </div>
         </div>
 
+        {/* Playlist PIN Protection Card */}
+        <div className="sv-surface border sv-border rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-amber-500 dark:text-amber-400" />
+              <h3 className="text-sm font-semibold sv-text">
+                PIN zaključavanje listi
+              </h3>
+            </div>
+            <span
+              className={`text-xs font-medium ${
+                hasPlaylistPin ? 'text-emerald-600 dark:text-emerald-400' : 'sv-text-muted'
+              }`}
+            >
+              {hasPlaylistPin ? 'PIN aktivan' : 'PIN nije postavljen'}
+            </span>
+          </div>
+
+          <p className="text-xs sv-text-muted leading-relaxed">
+            Zaključajte pojedine M3U liste, Xtream račune ili Stalker portale PIN-om. Zaključani izvori skrivaju kanale i EPG dok ne unesete PIN.
+          </p>
+
+          <form onSubmit={handlePinSaveSubmit} className="space-y-3">
+            {hasPlaylistPin && (
+              <div className="space-y-1">
+                <label className="block text-xs font-medium sv-text-secondary">
+                  Trenutni PIN
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={pinCurrentInput}
+                  onChange={(e) => setPinCurrentInput(e.target.value)}
+                  placeholder="Unesite trenutni PIN"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block text-xs font-medium sv-text-secondary">
+                  {hasPlaylistPin ? 'Novi PIN (min. 4 znaka)' : 'PIN (min. 4 znaka)'}
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={pinNewInput}
+                  onChange={(e) => setPinNewInput(e.target.value)}
+                  placeholder="••••"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium sv-text-secondary">
+                  Potvrdi PIN
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={pinConfirmInput}
+                  onChange={(e) => setPinConfirmInput(e.target.value)}
+                  placeholder="••••"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3 py-2 text-sm sv-text outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={pinBusy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {hasPlaylistPin ? 'Promijeni PIN' : 'Postavi PIN za liste'}
+              </button>
+
+              {hasPlaylistPin && (
+                <button
+                  type="button"
+                  disabled={pinBusy}
+                  onClick={handlePinRemove}
+                  className="px-3.5 py-2 text-xs font-medium sv-surface-alt hover:bg-red-500/10 border sv-border hover:border-red-500/60 sv-text-secondary hover:text-red-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  Ukloni PIN
+                </button>
+              )}
+            </div>
+
+            {pinFeedback && (
+              <div
+                className={`text-xs px-3 py-2 rounded-lg border ${
+                  pinFeedback.type === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/40 text-red-600 dark:text-red-300'
+                }`}
+              >
+                {pinFeedback.text}
+              </div>
+            )}
+          </form>
+        </div>
+
         {/* Saved Sources List */}
-        <div className="bg-[#121824] border border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-100">Spremljeni izvori</h3>
-            <span className="text-xs text-slate-400 tabular-nums">{sources.length}</span>
+        <div className="sv-surface border sv-border rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b sv-border flex items-center justify-between">
+            <h3 className="text-sm font-semibold sv-text">Spremljeni izvori</h3>
+            <span className="text-xs sv-text-muted tabular-nums">{sources.length}</span>
           </div>
 
           {sources.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-400">
-              Nema spremljenih IPTV izvora. Dodajte M3U, Xtream ili Stalker s lijeve strane.
+            <div className="p-6 text-center text-xs sv-text-muted">
+              Nema spremljenih IPTV izvora. Dodajte M3U, Xtream, Stalker ili upotrijebite web sučelje s lijeve strane.
             </div>
           ) : (
-            <div className="divide-y divide-slate-800">
-              {sources.map((src) => (
-                <div key={src.id} className="p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <div className="text-sm font-medium text-slate-100 truncate">
-                      {src.name}
-                    </div>
-                    <div className="text-xs text-slate-400 truncate tabular-nums">
-                      <span className="font-mono uppercase">{src.sourceType}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{src.channelCount} kanala</span>
-                      {src.macAddress && (
-                        <>
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {sources.map((src) => {
+                const expiry = formatExpiryMeta(src.expDateIso);
+                const connLabel = formatConnectionsMeta(src);
+                const isSessionUnlocked = unlockedSourceIds.includes(src.id);
+                const isMasked = Boolean(src.isLocked && !isSessionUnlocked);
+                const typeLabel =
+                  src.sourceType === 'stalker'
+                    ? 'Stalker Portal'
+                    : src.sourceType === 'xtream'
+                      ? 'Xtream Codes'
+                      : src.sourceType === 'm3u_url'
+                        ? 'M3U URL'
+                        : 'M3U Datoteka';
+                const isPromptOpen = sourcePinPrompt?.sourceId === src.id;
+
+                return (
+                  <div key={src.id} className="p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {src.isLocked && (
+                            <Lock className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
+                          )}
+                          <span className="text-sm font-medium sv-text truncate">
+                            {src.name}
+                          </span>
+                        </div>
+                        <div className="text-xs sv-text-muted truncate tabular-nums">
+                          <span className="font-medium sv-text-secondary">{typeLabel}</span>
                           <span aria-hidden="true"> · </span>
-                          <span className="font-mono">{src.macAddress}</span>
-                        </>
+                          <span>{isMasked ? 'Zaključano PIN-om' : `${src.channelCount} kanala`}</span>
+                          {src.macAddress && !isMasked && (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="font-mono">{src.macAddress}</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums">
+                          <span
+                            className={
+                              expiry.tone === 'expired'
+                                ? 'text-red-500 dark:text-red-400 font-medium'
+                                : expiry.tone === 'warn'
+                                  ? 'text-amber-600 dark:text-amber-300 font-medium'
+                                  : expiry.tone === 'ok'
+                                    ? 'text-emerald-600 dark:text-emerald-300'
+                                    : 'sv-text-muted'
+                            }
+                          >
+                            {expiry.text}
+                          </span>
+                          <span aria-hidden="true" className="sv-text-muted">
+                            ·
+                          </span>
+                          <span className="sv-text-secondary">{connLabel}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {src.isLocked ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSourcePinPrompt({ sourceId: src.id, action: 'remove_lock' });
+                              setSourcePinValue('');
+                              setSourcePinError(null);
+                            }}
+                            title="Ukloni PIN zaštitu s ovog izvora"
+                            aria-label="Ukloni PIN zaštitu"
+                            className="p-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-amber-600 dark:text-amber-300"
+                          >
+                            <Unlock className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (hasPlaylistPin) {
+                                onLockSourceWithPin(src.id).catch(() => {});
+                              } else {
+                                setSourcePinPrompt({
+                                  sourceId: src.id,
+                                  action: 'set_pin_and_lock',
+                                });
+                                setSourcePinValue('');
+                                setSourcePinError(null);
+                              }
+                            }}
+                            title="Zaključaj izvor PIN-om"
+                            aria-label="Zaključaj izvor PIN-om"
+                            className="p-1.5 rounded-md sv-surface-alt sv-hover border sv-border sv-text-secondary hover:text-amber-500"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+
+                        {src.sourceType !== 'm3u_file' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onToggleSourceAutoRefresh(src.id)}
+                              className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                                src.autoRefresh
+                                  ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
+                                  : 'sv-surface-alt sv-border sv-text-muted'
+                              }`}
+                            >
+                              {src.autoRefresh ? 'Auto: DA' : 'Auto: NE'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRefreshSingleSource(src.id)}
+                              aria-label="Osvježi izvor"
+                              className="p-1.5 rounded-md sv-surface-alt sv-hover border sv-border sv-text-secondary"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (src.isLocked && hasPlaylistPin) {
+                              setSourcePinPrompt({ sourceId: src.id, action: 'delete_locked' });
+                              setSourcePinValue('');
+                              setSourcePinError(null);
+                            } else {
+                              onDeleteSource(src.id);
+                            }
+                          }}
+                          aria-label="Obriši izvor"
+                          className="p-1.5 rounded-md sv-surface-alt hover:bg-red-500/15 border sv-border sv-text-muted hover:text-red-500"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isPromptOpen && sourcePinPrompt && (
+                      <form
+                        onSubmit={handleSourcePinConfirm}
+                        className="p-3 rounded-lg sv-surface-alt border sv-border space-y-2.5"
+                      >
+                        <div className="text-xs font-medium sv-text">
+                          {sourcePinPrompt.action === 'set_pin_and_lock'
+                            ? 'Postavite novi PIN (min. 4 znaka) za zaključavanje ove liste:'
+                            : sourcePinPrompt.action === 'remove_lock'
+                              ? 'Unesite PIN kako biste trajno uklonili zaštitu s ove liste:'
+                              : 'Unesite PIN za potvrdu brisanja zaključane liste:'}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="password"
+                            autoFocus
+                            autoComplete="off"
+                            value={sourcePinValue}
+                            onChange={(e) => setSourcePinValue(e.target.value)}
+                            placeholder="Unesite PIN..."
+                            className="flex-1 min-w-[140px] sv-surface border sv-border focus:border-blue-500 rounded-lg px-3 py-1.5 text-xs sv-text outline-none"
+                          />
+                          <button
+                            type="submit"
+                            disabled={sourcePinBusy}
+                            className="px-3 py-1.5 text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg whitespace-nowrap"
+                          >
+                            Potvrdi
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSourcePinPrompt(null);
+                              setSourcePinValue('');
+                              setSourcePinError(null);
+                            }}
+                            className="px-3 py-1.5 text-xs font-medium sv-surface sv-hover border sv-border sv-text-secondary rounded-lg whitespace-nowrap"
+                          >
+                            Odustani
+                          </button>
+                        </div>
+                        {sourcePinError && (
+                          <div className="text-[11px] text-red-500 dark:text-red-400">{sourcePinError}</div>
+                        )}
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Saved EPG Sources with Enable / Disable switches */}
+        <div className="sv-surface border sv-border rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b sv-border flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Calendar className="w-4 h-4 sv-accent-text" />
+              <h3 className="text-sm font-semibold sv-text">EPG izvori</h3>
+              <span className="text-xs sv-text-muted tabular-nums">
+                ({epgSources.filter((e) => e.enabled).length}/{epgSources.length})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenEpgTab}
+              className="text-xs font-medium sv-accent-text hover:opacity-80 whitespace-nowrap shrink-0"
+            >
+              Dodaj / Uredi u EPG vodiču
+            </button>
+          </div>
+
+          {epgSources.length === 0 ? (
+            <div className="p-6 text-center text-xs sv-text-muted">
+              Nema dodanih EPG izvora. Dodajte listu s xml_plus vodičem ili dodatni XMLTV izvor u EPG vodiču.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {epgSources.map((epg) => (
+                <div
+                  key={epg.id}
+                  className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    epg.enabled ? '' : 'opacity-65'
+                  }`}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-medium sv-text truncate">
+                        {epg.name}
+                      </span>
+                      {epg.isPrimary && (
+                        <span className="text-[11px] font-semibold sv-accent-text">
+                          · Primarni
+                        </span>
                       )}
+                    </div>
+                    {epg.url && (
+                      <div className="text-[11px] font-mono sv-text-muted truncate">
+                        {epg.url}
+                      </div>
+                    )}
+                    <div className="text-[11px] sv-text-muted tabular-nums">
+                      {epg.programCount} emisija
+                      {epg.errorMsg && <span className="text-red-500 dark:text-red-400"> · {epg.errorMsg}</span>}
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {src.sourceType !== 'm3u_file' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onToggleSourceAutoRefresh(src.id)}
-                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                            src.autoRefresh
-                              ? 'bg-emerald-950/50 border-emerald-800 text-emerald-300'
-                              : 'bg-[#0B0F17] border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {src.autoRefresh ? 'Auto: DA' : 'Auto: NE'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRefreshSingleSource(src.id)}
-                          aria-label="Osvježi izvor"
-                          className="p-1.5 rounded-md bg-[#0B0F17] hover:bg-slate-800 border border-slate-800 text-slate-300"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        </button>
-                      </>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {!epg.isPrimary && (
+                      <button
+                        type="button"
+                        onClick={() => onSetPrimaryEpgSource(epg.id)}
+                        title="Postavi kao primarni EPG"
+                        className="p-1.5 rounded-md sv-surface-alt sv-hover border sv-border text-amber-500 dark:text-amber-400"
+                      >
+                        <Star className="w-3.5 h-3.5" />
+                      </button>
                     )}
+
                     <button
                       type="button"
-                      onClick={() => onDeleteSource(src.id)}
-                      aria-label="Obriši izvor"
-                      className="p-1.5 rounded-md bg-[#0B0F17] hover:bg-red-950/60 border border-slate-800 text-slate-400 hover:text-red-400"
+                      role="switch"
+                      aria-checked={epg.enabled}
+                      onClick={() => onToggleEpgSource(epg.id)}
+                      className={`inline-flex items-center gap-2 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        epg.enabled
+                          ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
+                          : 'sv-surface-alt sv-border sv-text-muted'
+                      }`}
+                    >
+                      <span
+                        className={`relative inline-flex h-3.5 w-6 items-center rounded-full transition-colors ${
+                          epg.enabled ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white transition-transform ${
+                            epg.enabled ? 'translate-x-3' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                      {epg.enabled ? 'Omogućen' : 'Onemogućen'}
+                    </button>
+
+                    {epg.url && (
+                      <button
+                        type="button"
+                        disabled={isLoadingEpg}
+                        onClick={() => {
+                          onRefreshEpgSource(epg.id).catch(() => {});
+                        }}
+                        aria-label="Osvježi EPG izvor"
+                        className="p-1.5 rounded-md sv-surface-alt sv-hover border sv-border sv-text-secondary disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteEpgSource(epg.id)}
+                      aria-label="Obriši EPG izvor"
+                      className="p-1.5 rounded-md sv-surface-alt hover:bg-red-500/15 border sv-border sv-text-muted hover:text-red-500"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

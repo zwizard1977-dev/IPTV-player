@@ -18,6 +18,23 @@ export const CATEGORY_ORDER = [
   'Ostalo',
 ];
 
+const ADULT_CONTENT_REGEX =
+  /\b(adult|adults|xxx|18\+|for\s*adults?|erotic|erotika|porn|porno|playboy|hustler|brazzers|penthouse|vivid|dorcel|redlight|blue\s*hustler|private\s*tv|sex\s*(?:tv|view|club|channel)|venus\s*tv|spicy\s*tv|bangbros|reality\s*kings|naughty\s*america)\b/i;
+
+export function isAdultContent(
+  name?: string,
+  group?: string,
+  url?: string,
+): boolean {
+  const combined = `${group || ''} ${name || ''} ${(url || '').split('?')[0]}`
+    .replace(/[|/_-]+/g, ' ')
+    .trim();
+  if (!combined) return false;
+  if (ADULT_CONTENT_REGEX.test(combined)) return true;
+  if (/(?:^|\s)(?:xxx|18\+)(?:\s|$)/i.test(combined)) return true;
+  return false;
+}
+
 export function isSeriesStream(
   rawGroup: string | undefined,
   url?: string,
@@ -163,8 +180,14 @@ export function normalizeChannelCategory(
 }
 
 export function detectStreamFormat(url: string): Channel['format'] {
-  const lower = url.toLowerCase();
+  const lower = url.toLowerCase().trim();
   const clean = lower.split('?')[0];
+  if (lower.startsWith('rtsp://') || lower.startsWith('rtsps://')) {
+    return 'rtsp';
+  }
+  if (clean.endsWith('.mpd') || /[?&](?:type|output|format)=(?:mpd|dash)(?:&|$)/i.test(lower)) {
+    return 'dash';
+  }
   if (clean.endsWith('.m3u8') || /[?&](?:type|output|format)=m3u8(?:&|$)/i.test(lower)) {
     return 'm3u8';
   }
@@ -200,7 +223,12 @@ export function parseM3uClient(
     if (line.startsWith('#EXTM3U')) {
       const epgMatch = line.match(/(?:url-tvg|x-tvg-url)=["']([^"']+)["']/i);
       if (epgMatch && epgMatch[1]) {
-        detectedEpgUrl = epgMatch[1].trim();
+        const candidates = epgMatch[1]
+          .split(',')
+          .map((u) => u.trim())
+          .filter(Boolean);
+        detectedEpgUrl =
+          candidates.find((u) => /^https?:\/\//i.test(u)) || candidates[0] || '';
       }
       continue;
     }
@@ -229,7 +257,12 @@ export function parseM3uClient(
       continue;
     }
 
-    if (line.startsWith('http://') || line.startsWith('https://')) {
+    if (
+      line.startsWith('http://') ||
+      line.startsWith('https://') ||
+      line.startsWith('rtsp://') ||
+      line.startsWith('rtsps://')
+    ) {
       const meta = currentMeta || { name: `Kanal ${channels.length + 1}`, group: 'Općenito' };
       const chName = meta.name || `Kanal ${channels.length + 1}`;
       const contentType = detectContentType(meta.group, line, chName);
@@ -260,17 +293,28 @@ export function parseM3uClient(
 }
 
 function parseXmltvDateClient(raw: string): number {
-  const match = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?/);
-  if (!match) return Date.now();
-  const [, y, m, d, hh, mm, ss, tz] = match;
-  const isoBase = `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
-  if (tz) {
-    return Date.parse(`${isoBase}${tz.slice(0, 3)}:${tz.slice(3)}`);
+  const trimmed = raw.trim();
+  const match = trimmed.match(
+    /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*([+-]\d{2}:?\d{2}|Z|UTC|GMT)?/i,
+  );
+  if (match) {
+    const [, y, m, d, hh, mm, ss = '00', rawTz] = match;
+    const isoBase = `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
+    if (!rawTz || /^(Z|UTC|GMT)$/i.test(rawTz)) {
+      return Date.parse(`${isoBase}Z`);
+    }
+    const cleanTz = rawTz.includes(':') ? rawTz : `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`;
+    return Date.parse(`${isoBase}${cleanTz}`);
   }
-  return Date.parse(`${isoBase}Z`);
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? NaN : parsed;
 }
 
-export function parseXmltvClient(xmlText: string): EpgProgram[] {
+export function parseXmltvClient(
+  xmlText: string,
+  epgSourceId = 'local_epg',
+  epgSourceName?: string,
+): EpgProgram[] {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
   const parseError = doc.querySelector('parsererror');
@@ -279,32 +323,65 @@ export function parseXmltvClient(xmlText: string): EpgProgram[] {
   }
 
   const channelNames = new Map<string, string>();
+  const channelIcons = new Map<string, string>();
   doc.querySelectorAll('channel').forEach((el) => {
     const id = el.getAttribute('id');
+    if (!id) return;
+    const idKey = id.toLowerCase();
     const dn = el.querySelector('display-name')?.textContent?.trim();
-    if (id && dn) channelNames.set(id, dn);
+    if (dn) channelNames.set(idKey, dn);
+    const iconSrc = el.querySelector('icon')?.getAttribute('src')?.trim();
+    if (iconSrc && /^https?:\/\//i.test(iconSrc)) {
+      channelIcons.set(idKey, iconSrc);
+    }
   });
+
+  const now = Date.now();
+  const staleCutoff = now - 6 * 60 * 60 * 1000;
+  const futureCutoff = now + 48 * 60 * 60 * 1000;
+  const perChannelCount = new Map<string, number>();
+  const MAX_PER_CHANNEL = 24;
+  const MAX_TOTAL_PROGRAMS = 18000;
 
   const programs: EpgProgram[] = [];
   const progNodes = doc.querySelectorAll('programme');
-  progNodes.forEach((el, idx) => {
-    if (programs.length >= 4000) return;
+  for (let idx = 0; idx < progNodes.length && programs.length < MAX_TOTAL_PROGRAMS; idx += 1) {
+    const el = progNodes[idx];
     const start = el.getAttribute('start');
     const stop = el.getAttribute('stop');
     const channelId = el.getAttribute('channel');
-    if (!start || !stop || !channelId) return;
+    if (!start || !channelId) continue;
+
+    const startMs = parseXmltvDateClient(start);
+    if (Number.isNaN(startMs)) continue;
+    let stopMs = stop ? parseXmltvDateClient(stop) : NaN;
+    if (Number.isNaN(stopMs)) {
+      stopMs = startMs + 60 * 60 * 1000;
+    }
+    if (stopMs < staleCutoff || startMs > futureCutoff) continue;
+
+    const chanKey = channelId.toLowerCase();
+    const count = perChannelCount.get(chanKey) || 0;
+    if (count >= MAX_PER_CHANNEL) continue;
+    perChannelCount.set(chanKey, count + 1);
+
+    const progIcon =
+      el.querySelector('icon')?.getAttribute('src')?.trim() || channelIcons.get(chanKey);
 
     programs.push({
-      id: `xml_epg_${idx + 1}`,
+      id: `${epgSourceId}_epg_${programs.length + 1}`,
       channelId,
-      channelName: channelNames.get(channelId),
+      channelName: channelNames.get(chanKey),
+      channelIcon: progIcon && /^https?:\/\//i.test(progIcon) ? progIcon : undefined,
+      epgSourceId,
+      epgSourceName,
       title: el.querySelector('title')?.textContent?.trim() || 'Bez naslova',
-      description: el.querySelector('desc')?.textContent?.trim() || undefined,
+      description: el.querySelector('desc')?.textContent?.trim().slice(0, 260) || undefined,
       category: el.querySelector('category')?.textContent?.trim() || undefined,
-      startMs: parseXmltvDateClient(start),
-      stopMs: parseXmltvDateClient(stop),
+      startMs,
+      stopMs,
     });
-  });
+  }
 
   return programs;
 }
@@ -342,7 +419,7 @@ https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4
 https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4`;
 
   const xmltvText = `<?xml version="1.0" encoding="UTF-8"?>
-<tv generator-info-name="StreamVault-EPG">
+<tv generator-info-name="Wizard-EPG">
   <channel id="mux.hls.1"><display-name>Mux Live HLS 1080p</display-name></channel>
   <channel id="apple.bipbop.1"><display-name>Apple BipBop HLS Stream</display-name></channel>
   <channel id="blender.bbb.1"><display-name>Big Buck Bunny HD</display-name></channel>

@@ -173,7 +173,7 @@ export function CloudVaultView({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `streamvault_backup_${new Date().toISOString().slice(0, 10)}.iptvbak`;
+      a.download = `wizard_iptv_backup_${new Date().toISOString().slice(0, 10)}.iptvbak`;
       a.click();
       URL.revokeObjectURL(url);
       setBackupFeedback({
@@ -314,33 +314,33 @@ export function CloudVaultView({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* Row 1: Cloud Sync & Multi-device account */}
-      <div className="bg-[#121824] border border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+      <div className="sv-surface border rounded-xl p-4 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 sm:gap-5">
         <div className="space-y-1.5">
-          <div className="flex items-center gap-2.5 text-sm font-semibold text-slate-100">
-            <Cloud className="w-4 h-4 text-blue-400" />
+          <div className="flex items-center gap-2.5 text-sm font-semibold sv-text">
+            <Cloud className="w-4 h-4 sv-accent-text" />
             Sinkronizacija između više uređaja u oblaku
           </div>
-          <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
+          <p className="text-xs sv-text-muted max-w-2xl leading-relaxed">
             {user
               ? `Prijavljeni ste kao ${user.email}. Vaše M3U/Xtream/Stalker liste, postavke i šifrirani ključevi automatski se sinkroniziraju na svim prijavljenim TV Box, mobilnim i web uređajima.`
               : 'Prijavite se Google računom za automatsku sinkronizaciju lista, MAC adresa, postavki i enkriptiranih sigurnosnih kopija između više uređaja.'}
           </p>
           {cloudSyncStatus && (
-            <p className="text-xs text-blue-300 tabular-nums">{cloudSyncStatus}</p>
+            <p className="text-xs sv-accent-text tabular-nums">{cloudSyncStatus}</p>
           )}
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
           {!authReady ? (
-            <span className="text-xs text-slate-400">Provjera sesije...</span>
+            <span className="text-xs sv-text-muted">Provjera sesije...</span>
           ) : user ? (
             <>
               <button
                 type="button"
                 onClick={onSyncNowToCloud}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Sinkroniziraj sada
@@ -348,7 +348,7 @@ export function CloudVaultView({
               <button
                 type="button"
                 onClick={onSignOut}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Odjava
@@ -358,7 +358,7 @@ export function CloudVaultView({
             <button
               type="button"
               onClick={onGoogleSignIn}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <LogIn className="w-4 h-4" />
               Prijava Google računom
@@ -368,45 +368,45 @@ export function CloudVaultView({
       </div>
 
       {/* Row 2: Encrypted Backup & In-App Password/Key Manager */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
         {/* Left: Backup & Restore (Local External & Cloud) */}
-        <div className="lg:col-span-6 bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-5">
+        <div className="lg:col-span-6 sv-surface border rounded-xl p-4 sm:p-6 space-y-5">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-slate-100">
+            <h2 className="text-base font-semibold sv-text">
               Sigurnosne kopije (Lokalno i Cloud)
             </h2>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs sv-text-muted">
               Izradite sigurnosnu kopiju svih lista, MAC adresa i postavki na USB/vanjski spremnik ili izravno u Cloud, s AES-256-GCM enkripcijom.
             </p>
           </div>
 
-          <div className="space-y-3 pt-2 border-t border-slate-800/80">
+          <div className="space-y-3 pt-2 border-t sv-border">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">
+              <label className="block text-xs font-medium sv-text-secondary">
                 Naziv sigurnosne kopije
               </label>
               <input
                 type="text"
                 value={backupLabel}
                 onChange={(e) => setBackupLabel(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none"
+                className="w-full sv-surface-alt border rounded-lg px-3 py-2 text-sm sv-text outline-none"
               />
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+            <label className="flex items-center gap-2.5 text-xs sv-text-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={encryptBackup}
                 onChange={(e) => setEncryptBackup(e.target.checked)}
-                className="rounded border-slate-700 bg-[#0B0F17] text-blue-600"
+                className="rounded border sv-surface-alt text-blue-600"
               />
               Šifriraj podatke pomoću AES-256-GCM enkripcije (PBKDF2 250k)
             </label>
 
             {encryptBackup && (
-              <div className="space-y-2 p-3.5 bg-[#0B0F17] border border-slate-800 rounded-lg">
+              <div className="space-y-2 p-3.5 sv-surface-alt border rounded-lg">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-slate-300">
+                  <label className="text-xs font-medium sv-text-secondary">
                     Ključ za enkripciju / dekripciju
                   </label>
                   <button
@@ -425,7 +425,7 @@ export function CloudVaultView({
                         }).catch(() => {});
                       }
                     }}
-                    className="text-xs text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap shrink-0"
+                    className="text-xs sv-accent-text hover:opacity-80 font-medium whitespace-nowrap shrink-0"
                   >
                     Generiraj siguran ključ
                   </button>
@@ -438,9 +438,9 @@ export function CloudVaultView({
                     onSetActiveDecryptionKey(e.target.value);
                   }}
                   placeholder="Unesite ili generirajte ključ (min. 4 znaka)"
-                  className="w-full bg-[#121824] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 outline-none"
+                  className="w-full sv-surface border rounded-lg px-3 py-2 text-xs font-mono sv-text outline-none"
                 />
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] sv-text-muted">
                   Svoj aktivni ključ uvijek možete sigurno spremiti i kopirati u Upravitelju ključeva s desne strane.
                 </p>
               </div>
@@ -451,16 +451,16 @@ export function CloudVaultView({
                 type="button"
                 disabled={busyBackup}
                 onClick={handleExportLocal}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                <Download className="w-3.5 h-3.5 text-blue-400" />
+                <Download className="w-3.5 h-3.5 sv-accent-text" />
                 Spremi na lokalni spremnik (.iptvbak)
               </button>
               <button
                 type="button"
                 disabled={busyBackup || !user}
                 onClick={handleExportCloud}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <CloudUpload className="w-3.5 h-3.5" />
                 Spremi izravno na Cloud
@@ -469,8 +469,8 @@ export function CloudVaultView({
           </div>
 
           {/* Restore Section */}
-          <div className="space-y-3 pt-4 border-t border-slate-800">
-            <h3 className="text-sm font-semibold text-slate-100">
+          <div className="space-y-3 pt-4 border-t sv-border">
+            <h3 className="text-sm font-semibold sv-text">
               Vraćanje (Dekripcija i oporavak)
             </h3>
             <div className="flex flex-col sm:flex-row gap-2.5">
@@ -479,10 +479,10 @@ export function CloudVaultView({
                 value={restoreKeyInput}
                 onChange={(e) => setRestoreKeyInput(e.target.value)}
                 placeholder="Ključ za dekripciju (.iptvbak / Cloud)"
-                className="flex-1 bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 outline-none"
+                className="flex-1 sv-surface-alt border rounded-lg px-3 py-2 text-xs font-mono sv-text outline-none"
               />
-              <label className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg cursor-pointer whitespace-nowrap shrink-0">
-                <FileUp className="w-3.5 h-3.5 text-blue-400" />
+              <label className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg cursor-pointer whitespace-nowrap shrink-0">
+                <FileUp className="w-3.5 h-3.5 sv-accent-text" />
                 Učitaj lokalnu kopiju
                 <input
                   type="file"
@@ -500,8 +500,8 @@ export function CloudVaultView({
               <div
                 className={`text-xs px-3.5 py-2.5 rounded-lg border ${
                   backupFeedback.type === 'ok'
-                    ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
-                    : 'bg-red-950/40 border-red-800 text-red-300'
+                    ? 'bg-emerald-500/15 border-emerald-600/50 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-red-500/15 border-red-600/50 text-red-700 dark:text-red-300'
                 }`}
               >
                 {backupFeedback.text}
@@ -510,28 +510,28 @@ export function CloudVaultView({
 
             {/* Cloud Backups List */}
             <div className="space-y-2 pt-2">
-              <div className="flex items-center justify-between text-xs text-slate-400">
+              <div className="flex items-center justify-between text-xs sv-text-muted">
                 <span>Cloud sigurnosne kopije</span>
                 <span className="tabular-nums">{cloudBackups.length}</span>
               </div>
               {cloudBackups.length === 0 ? (
-                <p className="text-xs text-slate-500 py-2">
+                <p className="text-xs sv-text-muted py-2">
                   {user
                     ? 'Još nemate spremljenih sigurnosnih kopija na Cloudu.'
                     : 'Prijavite se za pregled svojih Cloud sigurnosnih kopija.'}
                 </p>
               ) : (
-                <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg overflow-hidden">
+                <div className="divide-y sv-border border rounded-lg overflow-hidden">
                   {cloudBackups.map((bak) => (
                     <div
                       key={bak.id}
-                      className="p-3 bg-[#0B0F17] flex items-center justify-between gap-3"
+                      className="p-3 sv-surface-alt flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-100 truncate">
+                        <div className="text-xs font-medium sv-text truncate">
                           {bak.label}
                         </div>
-                        <div className="text-[11px] text-slate-400 tabular-nums truncate">
+                        <div className="text-[11px] sv-text-muted tabular-nums truncate">
                           <span>{bak.isEncrypted ? 'AES-256-GCM' : 'Nešifrirano'}</span>
                           <span aria-hidden="true"> · </span>
                           <span>{bak.deviceName}</span>
@@ -563,7 +563,7 @@ export function CloudVaultView({
                               )
                               .finally(() => setBusyBackup(false));
                           }}
-                          className="px-2.5 py-1 text-xs font-medium bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 rounded-md whitespace-nowrap shrink-0"
+                          className="px-2.5 py-1 text-xs font-medium sv-accent-soft rounded-md whitespace-nowrap shrink-0"
                         >
                           Vrati
                         </button>
@@ -571,7 +571,7 @@ export function CloudVaultView({
                           type="button"
                           onClick={() => onDeleteCloudBackup(bak.id)}
                           aria-label="Obriši Cloud kopiju"
-                          className="p-1.5 text-slate-500 hover:text-red-400 rounded-md"
+                          className="p-1.5 sv-text-muted hover:text-red-600 dark:hover:text-red-400 rounded-md"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -585,14 +585,14 @@ export function CloudVaultView({
         </div>
 
         {/* Right: In-App Password & Decryption Key Manager */}
-        <div className="lg:col-span-6 bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-5">
+        <div className="lg:col-span-6 sv-surface border rounded-xl p-4 sm:p-6 space-y-5">
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-base font-semibold text-slate-100">
-                <ShieldCheck className="w-4 h-4 text-blue-400" />
+              <div className="flex items-center gap-2 text-base font-semibold sv-text">
+                <ShieldCheck className="w-4 h-4 sv-accent-text" />
                 Upravitelj ključeva i lozinki
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs sv-text-muted">
                 Sigurno pohranite ključ za dekripciju sigurnosnih kopija, Xtream lozinke i MAC adrese.
               </p>
             </div>
@@ -600,7 +600,7 @@ export function CloudVaultView({
               <button
                 type="button"
                 onClick={onLockVault}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-lg whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg whitespace-nowrap shrink-0"
               >
                 <Lock className="w-3.5 h-3.5" />
                 Zaključaj
@@ -611,15 +611,15 @@ export function CloudVaultView({
           {!isVaultUnlocked ? (
             <form
               onSubmit={handlePinSubmit}
-              className="p-5 bg-[#0B0F17] border border-slate-800 rounded-xl space-y-4"
+              className="p-5 sv-surface-alt border rounded-xl space-y-4"
             >
-              <div className="flex items-center gap-2.5 text-sm font-medium text-slate-200">
-                <KeyRound className="w-4 h-4 text-amber-400" />
+              <div className="flex items-center gap-2.5 text-sm font-medium sv-text">
+                <KeyRound className="w-4 h-4 text-amber-500 dark:text-amber-400" />
                 {masterPinSet
                   ? 'Otključajte upravitelj lozinki glavnim PIN-om'
                   : 'Postavite glavni PIN za zaštitu ključeva'}
               </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
+              <p className="text-xs sv-text-muted leading-relaxed">
                 {masterPinSet
                   ? 'Unesite svoj glavni PIN kako biste vidjeli i kopirali spremljeni ključ za dekripciju.'
                   : 'Svi ključevi i lozinke šifriraju se lokalno pomoću PBKDF2 + AES-256-GCM prije pohrane.'}
@@ -631,24 +631,24 @@ export function CloudVaultView({
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value)}
                   placeholder="Glavni PIN (npr. 4+ znaka)"
-                  className="flex-1 bg-[#121824] border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none"
+                  className="flex-1 sv-surface border rounded-lg px-3 py-2 text-sm font-mono sv-text outline-none"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg whitespace-nowrap shrink-0"
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium sv-accent-bg rounded-lg whitespace-nowrap shrink-0"
                 >
                   <Unlock className="w-3.5 h-3.5" />
                   {masterPinSet ? 'Otključaj trezor' : 'Postavi PIN i otključaj'}
                 </button>
               </div>
-              {pinError && <p className="text-xs text-red-400">{pinError}</p>}
+              {pinError && <p className="text-xs text-red-600 dark:text-red-400">{pinError}</p>}
             </form>
           ) : (
             <div className="space-y-5">
               {/* Add new key/credential form */}
               <form
                 onSubmit={handleAddVaultEntry}
-                className="p-4 bg-[#0B0F17] border border-slate-800 rounded-xl space-y-3"
+                className="p-4 sv-surface-alt border rounded-xl space-y-3"
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <input
@@ -657,14 +657,14 @@ export function CloudVaultView({
                     value={newKeyTitle}
                     onChange={(e) => setNewKeyTitle(e.target.value)}
                     placeholder="Naziv (npr. Ključ za dekripciju)"
-                    className="bg-[#121824] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+                    className="sv-surface border rounded-lg px-3 py-2 text-xs sv-text outline-none"
                   />
                   <select
                     value={newKeyCat}
                     onChange={(e) =>
                       setNewKeyCat(e.target.value as VaultKeyEntry['category'])
                     }
-                    className="bg-[#121824] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+                    className="sv-surface border rounded-lg px-3 py-2 text-xs sv-text outline-none"
                   >
                     <option value="decryption_key">Ključ za dekripciju kopija</option>
                     <option value="xtream_cred">Xtream Codes lozinka</option>
@@ -679,7 +679,7 @@ export function CloudVaultView({
                     value={newKeyIdentifier}
                     onChange={(e) => setNewKeyIdentifier(e.target.value)}
                     placeholder="Korisničko ime / opis (opcionalno)"
-                    className="bg-[#121824] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+                    className="sv-surface border rounded-lg px-3 py-2 text-xs sv-text outline-none"
                   />
                   <div className="flex gap-2">
                     <input
@@ -688,12 +688,12 @@ export function CloudVaultView({
                       value={newKeySecret}
                       onChange={(e) => setNewKeySecret(e.target.value)}
                       placeholder="Ključ ili lozinka"
-                      className="flex-1 min-w-0 bg-[#121824] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 outline-none"
+                      className="flex-1 min-w-0 sv-surface border rounded-lg px-3 py-2 text-xs font-mono sv-text outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setNewKeySecret(generateStrongDecryptionKey())}
-                      className="px-2.5 py-2 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                      className="px-2.5 py-2 text-[11px] font-medium sv-surface sv-hover border sv-border-strong sv-text-secondary rounded-lg whitespace-nowrap shrink-0"
                     >
                       Generiraj
                     </button>
@@ -706,11 +706,11 @@ export function CloudVaultView({
                     value={newKeyHint}
                     onChange={(e) => setNewKeyHint(e.target.value)}
                     placeholder="Podsjetnik (opcionalno)"
-                    className="flex-1 bg-[#121824] border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
+                    className="flex-1 sv-surface border rounded-lg px-3 py-1.5 text-xs sv-text outline-none"
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium sv-accent-bg rounded-lg whitespace-nowrap shrink-0"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     Spremi u trezor
@@ -719,9 +719,9 @@ export function CloudVaultView({
               </form>
 
               {/* Saved Keys List */}
-              <div className="divide-y divide-slate-800 border border-slate-800 rounded-xl overflow-hidden">
+              <div className="divide-y sv-border border rounded-xl overflow-hidden">
                 {vaultEntries.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-400">
+                  <div className="p-6 text-center text-xs sv-text-muted">
                     Trezor je prazan. Dodajte svoj ključ za dekripciju iznad za brz pristup.
                   </div>
                 ) : (
@@ -729,13 +729,13 @@ export function CloudVaultView({
                     const isRevealed = Boolean(revealedIds[entry.id]);
                     const secret = entry.secretValue || '';
                     return (
-                      <div key={entry.id} className="p-4 bg-[#0B0F17] space-y-2">
+                      <div key={entry.id} className="p-4 sv-surface-alt space-y-2">
                         <div className="flex items-center justify-between gap-3">
                           <div className="min-w-0">
-                            <div className="text-sm font-medium text-slate-100 truncate">
+                            <div className="text-sm font-medium sv-text truncate">
                               {entry.title}
                             </div>
-                            <div className="text-[11px] text-slate-400">
+                            <div className="text-[11px] sv-text-muted">
                               <span>
                                 {entry.category === 'decryption_key'
                                   ? 'Ključ za dekripciju'
@@ -763,7 +763,7 @@ export function CloudVaultView({
                                   setBackupKeyInput(secret);
                                   setRestoreKeyInput(secret);
                                 }}
-                                className="px-2.5 py-1 text-[11px] font-medium bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 rounded-md whitespace-nowrap shrink-0"
+                                className="px-2.5 py-1 text-[11px] font-medium sv-accent-soft rounded-md whitespace-nowrap shrink-0"
                               >
                                 Primijeni za dekripciju
                               </button>
@@ -777,7 +777,7 @@ export function CloudVaultView({
                                 }))
                               }
                               aria-label={isRevealed ? 'Sakrij tajnu' : 'Prikaži tajnu'}
-                              className="p-1.5 text-slate-400 hover:text-slate-100 rounded-md"
+                              className="p-1.5 sv-text-muted hover:opacity-80 rounded-md"
                             >
                               {isRevealed ? (
                                 <EyeOff className="w-3.5 h-3.5" />
@@ -789,7 +789,7 @@ export function CloudVaultView({
                               type="button"
                               onClick={() => secret && handleCopy(entry.id, secret)}
                               aria-label="Kopiraj ključ"
-                              className="p-1.5 text-slate-400 hover:text-slate-100 rounded-md"
+                              className="p-1.5 sv-text-muted hover:opacity-80 rounded-md"
                             >
                               <Copy className="w-3.5 h-3.5" />
                             </button>
@@ -797,19 +797,19 @@ export function CloudVaultView({
                               type="button"
                               onClick={() => onDeleteVaultKey(entry.id)}
                               aria-label="Obriši unos"
-                              className="p-1.5 text-slate-500 hover:text-red-400 rounded-md"
+                              className="p-1.5 sv-text-muted hover:text-red-600 dark:hover:text-red-400 rounded-md"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 bg-[#121824] border border-slate-800 rounded-lg px-3 py-1.5">
-                          <code className="text-xs font-mono text-slate-200 truncate">
+                        <div className="flex items-center justify-between gap-2 sv-surface border rounded-lg px-3 py-1.5">
+                          <code className="text-xs font-mono sv-text-secondary truncate">
                             {isRevealed ? secret || '(Zaključano)' : '••••••••••••••••••••••••'}
                           </code>
                           {copiedId === entry.id && (
-                            <span className="text-[11px] text-emerald-400 whitespace-nowrap shrink-0">
+                            <span className="text-[11px] text-emerald-600 dark:text-emerald-400 whitespace-nowrap shrink-0">
                               Kopirano
                             </span>
                           )}

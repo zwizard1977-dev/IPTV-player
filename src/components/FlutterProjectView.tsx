@@ -39,20 +39,18 @@ export function FlutterProjectView() {
 
   return (
     <div className="space-y-6">
-      <div className="bg-[#121824] border border-slate-800 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="sv-surface border rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <h2 className="text-base font-semibold text-slate-100">
-            Flutter Projekt & pubspec.yaml Izvoz
+          <h2 className="text-base font-semibold sv-text">
+            Flutter Projekt, Media3 & Fire TV / Android TV Izvoz
           </h2>
-          <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-            Isključivo player (bez ugrađenih kanala — za vlastiti Xtream login, M3U URL/datoteku ili Stalker/Ministra portal) s dva playback enginea:{' '}
-            <span className="font-mono text-slate-200">ExoPlayer (Media3)</span> za gotovo trenutačni Live TV i{' '}
-            <span className="font-mono text-slate-200">libmpv (FFmpeg / media_kit)</span> za najširu kompatibilnost, uz{' '}
-            <span className="font-mono text-slate-200">http</span>,{' '}
-            <span className="font-mono text-slate-200">file_picker</span>,{' '}
-            <span className="font-mono text-slate-200">shared_preferences</span>,{' '}
-            <span className="font-mono text-slate-200">xml</span>,{' '}
-            <span className="font-mono text-slate-200">encrypt</span> i Firebase Cloud Sync.
+          <p className="text-xs sv-text-muted max-w-2xl leading-relaxed">
+            Isključivo player s podrškom za{' '}
+            <span className="font-mono sv-text-secondary">Media3 ExoPlayer (HLS, DASH, RTSP)</span>,{' '}
+            <span className="font-mono sv-text-secondary">libmpv (MPEG-TS .ts / 4K HEVC)</span> i{' '}
+            <span className="font-mono sv-text-secondary">libVLC</span>, uz{' '}
+            <span className="font-mono sv-text-secondary">HW / HW+ / SW</span> dekodiranje, 4-stazni EPG prikaz, promjenu tema te{' '}
+            <span className="font-mono sv-text-secondary">Leanback / D-Pad</span> manifest za sve Android uređaje i Amazon Fire TV.
           </p>
         </div>
 
@@ -60,7 +58,7 @@ export function FlutterProjectView() {
           type="button"
           disabled={downloading}
           onClick={handleDownloadZip}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
         >
           <Download className="w-4 h-4" />
           {downloading ? 'Pakiranje ZIP-a...' : 'Preuzmi Flutter Projekt (.zip)'}
@@ -68,7 +66,7 @@ export function FlutterProjectView() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <aside className="lg:col-span-4 bg-[#121824] border border-slate-800 rounded-xl overflow-hidden divide-y divide-slate-800">
+        <aside className="lg:col-span-4 sv-surface border rounded-xl overflow-hidden divide-y sv-border">
           {FLUTTER_PROJECT_FILES.map((file) => {
             const isSelected = file.path === activeFile.path;
             return (
@@ -77,24 +75,24 @@ export function FlutterProjectView() {
                 type="button"
                 onClick={() => setSelectedPath(file.path)}
                 className={`w-full text-left p-4 transition-colors ${
-                  isSelected ? 'bg-blue-600/15' : 'hover:bg-slate-800/40'
+                  isSelected ? 'sv-accent-soft' : 'sv-hover'
                 }`}
               >
                 <div className="flex items-center gap-2">
                   <FileCode2
                     className={`w-4 h-4 shrink-0 ${
-                      isSelected ? 'text-blue-400' : 'text-slate-500'
+                      isSelected ? 'sv-accent-text' : 'sv-text-muted'
                     }`}
                   />
                   <span
                     className={`text-xs font-mono font-medium truncate ${
-                      isSelected ? 'text-blue-300' : 'text-slate-200'
+                      isSelected ? 'sv-accent-text' : 'sv-text'
                     }`}
                   >
                     {file.path}
                   </span>
                 </div>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                <p className="text-xs sv-text-muted mt-1.5 leading-relaxed">
                   {file.summary}
                 </p>
               </button>
@@ -102,19 +100,19 @@ export function FlutterProjectView() {
           })}
         </aside>
 
-        <section className="lg:col-span-8 bg-[#121824] border border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3">
-            <span className="text-xs font-mono text-slate-200 truncate">
+        <section className="lg:col-span-8 sv-surface border rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b sv-border flex items-center justify-between gap-3">
+            <span className="text-xs font-mono sv-text-secondary truncate">
               {activeFile.path}
             </span>
             <button
               type="button"
               onClick={handleCopyFile}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               {copied ? (
                 <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   Kopirano
                 </>
               ) : (
@@ -125,7 +123,7 @@ export function FlutterProjectView() {
               )}
             </button>
           </div>
-          <pre className="p-5 text-xs font-mono text-slate-200 overflow-x-auto max-h-[680px] leading-relaxed bg-[#080B12]">
+          <pre className="p-5 text-xs font-mono text-slate-100 overflow-x-auto max-h-[680px] leading-relaxed bg-[#080B12]">
             <code>{activeFile.content}</code>
           </pre>
         </section>

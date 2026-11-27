@@ -1,13 +1,44 @@
-export type StreamFormat = 'auto' | 'm3u8' | 'ts' | 'mp4' | 'mkv';
+export type StreamFormat = 'auto' | 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'mkv';
 export type PlayerEngine = 'media3_exoplayer' | 'media_kit' | 'vlc';
+export type DecoderMode = 'auto' | 'hw' | 'hw_plus' | 'sw';
+export type UiThemeId = 'dark_studio' | 'oled_cinema' | 'emerald_tv';
 export type PlaylistSourceType = 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
-export type AppTab = 'live' | 'vod' | 'series' | 'epg' | 'sources' | 'vault' | 'flutter';
+export type AppTab = 'live' | 'vod' | 'series' | 'epg' | 'sources' | 'vault';
 
 export interface SeriesMeta {
   serverUrl: string;
   username: string;
   password: string;
   seriesId: string | number;
+}
+
+export interface ImdbRecommendedTitle {
+  imdbId?: string;
+  title: string;
+  year?: string;
+  posterUrl?: string;
+  imdbUrl?: string;
+  genres?: string[];
+}
+
+export interface ActorFilmographyItem {
+  imdbId?: string;
+  title: string;
+  year?: string;
+  posterUrl?: string;
+  imdbUrl?: string;
+}
+
+export interface ActorProfile {
+  name: string;
+  imdbId?: string;
+  photoUrl?: string;
+  birthDate?: string;
+  birthPlace?: string;
+  bio?: string;
+  imdbUrl?: string;
+  sourceLabel?: string;
+  filmography: ActorFilmographyItem[];
 }
 
 export interface ImdbMetadata {
@@ -25,6 +56,7 @@ export interface ImdbMetadata {
   director?: string;
   imdbUrl?: string;
   sourceLabel?: string;
+  similarTitles?: ImdbRecommendedTitle[];
 }
 
 export interface Channel {
@@ -38,7 +70,7 @@ export interface Channel {
   seriesMeta?: SeriesMeta;
   tvgId?: string;
   tvgName?: string;
-  format: 'm3u8' | 'ts' | 'mp4' | 'mkv' | 'unknown';
+  format: 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'mkv' | 'unknown';
   epgUrl?: string;
   catchupDays?: number;
   isFavorite?: boolean;
@@ -63,12 +95,39 @@ export interface PlaylistSource {
   channelCount: number;
   lastRefreshedIso?: string;
   rawM3uContent?: string;
+  expDateIso?: string;
+  maxConnections?: number;
+  activeConnections?: number;
+  accountStatus?: string;
+  isLocked?: boolean;
+}
+
+export interface PlaylistPinConfig {
+  hash: string;
+  salt: string;
+  updatedIso: string;
+}
+
+export interface EpgSource {
+  id: string;
+  name: string;
+  url?: string;
+  kind: 'playlist_primary' | 'url' | 'file';
+  isPrimary: boolean;
+  enabled: boolean;
+  programCount: number;
+  lastFetchedIso?: string;
+  playlistSourceId?: string;
+  errorMsg?: string;
 }
 
 export interface EpgProgram {
   id: string;
   channelId: string;
   channelName?: string;
+  channelIcon?: string;
+  epgSourceId?: string;
+  epgSourceName?: string;
   title: string;
   description?: string;
   category?: string;
@@ -76,10 +135,21 @@ export interface EpgProgram {
   stopMs: number;
 }
 
+export interface DeviceIdentity {
+  macAddress: string;
+  deviceKey: string;
+  createdIso: string;
+}
+
 export interface UserSettings {
   autoRefreshOnStart: boolean;
   preferredFormat: StreamFormat;
   playerEngine: PlayerEngine;
+  decoderMode: DecoderMode;
+  prefer4k: boolean;
+  uiTheme: UiThemeId;
+  tvRemoteMode: boolean;
+  hideAdultContent: boolean;
   defaultEpgUrl: string;
   activeDeviceName: string;
   useStreamProxy: boolean;

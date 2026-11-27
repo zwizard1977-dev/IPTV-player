@@ -1,13 +1,35 @@
 import { useMemo, useState } from 'react';
-import { Calendar, FileUp, Play, RefreshCw } from 'lucide-react';
-import type { Channel, EpgProgram } from '../types/iptv';
+import {
+  Calendar,
+  FileUp,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Star,
+  Trash2,
+  Tv,
+} from 'lucide-react';
+import type { Channel, EpgProgram, EpgSource } from '../types/iptv';
+import {
+  buildEpgIndex,
+  resolveChannelPicon,
+  resolvePiconImageSrc,
+  selectBestEpgForChannel,
+} from '../utils/epgMatcher';
 
 interface EpgGuideViewProps {
   channels: Channel[];
   epgPrograms: EpgProgram[];
+  epgSources: EpgSource[];
   defaultEpgUrl: string;
   isLoadingEpg: boolean;
-  onFetchEpgUrl: (url: string) => Promise<void>;
+  onAddEpgUrl: (url: string, name?: string) => Promise<void>;
+  onRefreshEpgSource: (epgSourceId: string) => Promise<void>;
+  onRefreshAllEpgSources: () => Promise<void>;
+  onToggleEpgSource: (epgSourceId: string) => void;
+  onSetPrimaryEpgSource: (epgSourceId: string) => void;
+  onDeleteEpgSource: (epgSourceId: string) => void;
   onUploadXmltvFile: (file: File) => Promise<void>;
   onTuneChannel: (channel: Channel) => void;
 }
@@ -22,169 +44,496 @@ function formatHour(ms: number): string {
 export function EpgGuideView({
   channels,
   epgPrograms,
+  epgSources,
   defaultEpgUrl,
   isLoadingEpg,
-  onFetchEpgUrl,
+  onAddEpgUrl,
+  onRefreshEpgSource,
+  onRefreshAllEpgSources,
+  onToggleEpgSource,
+  onSetPrimaryEpgSource,
+  onDeleteEpgSource,
   onUploadXmltvFile,
   onTuneChannel,
 }: EpgGuideViewProps) {
-  const [epgInput, setEpgInput] = useState(defaultEpgUrl);
+  const [epgUrlInput, setEpgUrlInput] = useState('');
+  const [epgNameInput, setEpgNameInput] = useState('');
+  const [epgSearch, setEpgSearch] = useState('');
+  const [visibleChannels, setVisibleChannels] = useState(50);
   const [selectedProgram, setSelectedProgram] = useState<EpgProgram | null>(null);
   const [epgError, setEpgError] = useState<string | null>(null);
+  const [refreshingSourceId, setRefreshingSourceId] = useState<string | null>(null);
+  const [piconStageByKey, setPiconStageByKey] = useState<
+    Record<string, 'direct' | 'proxy' | 'none'>
+  >({});
+
+  const epgIndex = useMemo(
+    () => buildEpgIndex(epgPrograms, epgSources),
+    [epgPrograms, epgSources],
+  );
 
   const groupedByChannel = useMemo(() => {
-    const map = new Map<
-      string,
-      { label: string; channelObj?: Channel; programs: EpgProgram[] }
-    >();
+    const rows: Array<{
+      key: string;
+      label: string;
+      piconRaw?: string;
+      channelObj?: Channel;
+      programs: EpgProgram[];
+      chosenSourceName: string | null;
+      isPrimarySource: boolean;
+    }> = [];
+
+    const matchedEpgChannelKeys = new Set<string>();
+    const seenPlaylistKeys = new Set<string>();
+    const nowCutoff = Date.now() - 2 * 60 * 60 * 1000;
 
     for (const ch of channels) {
-      const key = (ch.tvgId || ch.name).toLowerCase();
-      if (!map.has(key)) {
-        map.set(key, { label: ch.name, channelObj: ch, programs: [] });
+      if (ch.contentType === 'vod' || ch.contentType === 'series') continue;
+      const dedupeKey = `${ch.sourceId}_${(ch.tvgId || ch.name).toLowerCase()}`;
+      if (seenPlaylistKeys.has(dedupeKey)) continue;
+      seenPlaylistKeys.add(dedupeKey);
+
+      const best = selectBestEpgForChannel(ch, epgIndex);
+      if (best.programs.length > 0 && best.sourceId) {
+        const chIdInEpg = best.programs[0].channelId.toLowerCase();
+        matchedEpgChannelKeys.add(`${best.sourceId}::${chIdInEpg}`);
       }
+
+      const currentOrUpcoming = best.programs.filter((p) => p.stopMs >= nowCutoff);
+      const piconRaw =
+        resolveChannelPicon(ch, epgIndex) ||
+        best.programs.find((p) => Boolean(p.channelIcon))?.channelIcon;
+      rows.push({
+        key: ch.id,
+        label: ch.name,
+        piconRaw,
+        channelObj: ch,
+        programs: currentOrUpcoming.length > 0 ? currentOrUpcoming : best.programs,
+        chosenSourceName: best.sourceName,
+        isPrimarySource: best.isPrimarySource,
+      });
     }
 
+    // Also include remaining enabled EPG channels that didn't match a playlist channel
+    const unmatchedBuckets = new Map<
+      string,
+      {
+        label: string;
+        piconRaw?: string;
+        sourceName: string | null;
+        isPrimary: boolean;
+        programs: EpgProgram[];
+      }
+    >();
+    const disabledIds = new Set(epgSources.filter((s) => !s.enabled).map((s) => s.id));
+    const primaryIds = new Set(epgSources.filter((s) => s.isPrimary).map((s) => s.id));
+
     for (const prog of epgPrograms) {
-      const key = prog.channelId.toLowerCase();
-      const existing = map.get(key);
+      const srcId = prog.epgSourceId || 'default';
+      if (disabledIds.has(srcId)) continue;
+      if (prog.stopMs < nowCutoff) continue;
+      const key = `${srcId}::${prog.channelId.toLowerCase()}`;
+      if (matchedEpgChannelKeys.has(key)) continue;
+      const existing = unmatchedBuckets.get(key);
       if (existing) {
         existing.programs.push(prog);
+        if (!existing.piconRaw && prog.channelIcon) {
+          existing.piconRaw = prog.channelIcon;
+        }
       } else {
-        map.set(key, {
+        unmatchedBuckets.set(key, {
           label: prog.channelName || prog.channelId,
+          piconRaw: prog.channelIcon,
+          sourceName: prog.epgSourceName || null,
+          isPrimary: primaryIds.has(srcId),
           programs: [prog],
         });
       }
     }
 
-    return Array.from(map.values())
-      .map((entry) => ({
-        ...entry,
+    unmatchedBuckets.forEach((entry, bucketKey) => {
+      if (rows.length >= 1500) return;
+      rows.push({
+        key: bucketKey,
+        label: entry.label,
+        piconRaw: entry.piconRaw,
         programs: entry.programs.sort((a, b) => a.startMs - b.startMs),
-      }))
-      .filter((entry) => entry.programs.length > 0 || entry.channelObj);
-  }, [channels, epgPrograms]);
+        chosenSourceName: entry.sourceName,
+        isPrimarySource: entry.isPrimary,
+      });
+    });
 
-  const handleLoadUrl = async (e: React.FormEvent) => {
+    const q = epgSearch.trim().toLowerCase();
+    return rows
+      .filter((entry) => {
+        if (entry.programs.length === 0 && !entry.channelObj) return false;
+        if (!q) return true;
+        return (
+          entry.label.toLowerCase().includes(q) ||
+          (entry.chosenSourceName || '').toLowerCase().includes(q) ||
+          entry.programs.some((p) => p.title.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => {
+        const aPlay = a.channelObj ? 1 : 0;
+        const bPlay = b.channelObj ? 1 : 0;
+        if (aPlay !== bPlay) return bPlay - aPlay;
+        const aHas = a.programs.length > 0 ? 1 : 0;
+        const bHas = b.programs.length > 0 ? 1 : 0;
+        return bHas - aHas;
+      });
+  }, [channels, epgIndex, epgPrograms, epgSearch, epgSources]);
+
+  const handleAddUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!epgInput.trim()) return;
+    if (!epgUrlInput.trim()) return;
     setEpgError(null);
     try {
-      await onFetchEpgUrl(epgInput.trim());
+      await onAddEpgUrl(epgUrlInput.trim(), epgNameInput.trim() || undefined);
+      setEpgUrlInput('');
+      setEpgNameInput('');
     } catch (err) {
-      setEpgError(err instanceof Error ? err.message : 'Greška pri učitavanju XMLTV vodiča.');
+      setEpgError(err instanceof Error ? err.message : 'Greška pri dodavanju XMLTV izvora.');
     }
   };
 
+  const now = Date.now();
+  const visibleRows = groupedByChannel.slice(0, visibleChannels);
+  const liveChannels = channels.filter((c) => c.contentType !== 'vod' && c.contentType !== 'series');
+  const matchedLiveCount = groupedByChannel.filter(
+    (r) => Boolean(r.channelObj) && r.programs.length > 0,
+  ).length;
+
   return (
-    <div className="space-y-6">
-      <div className="bg-[#121824] border border-slate-800 rounded-xl p-5 space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="space-y-5 sm:space-y-6">
+      <div className="sv-surface border rounded-xl p-4 sm:p-5 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-slate-100">
-              XMLTV & M3U EPG TV vodič
+            <h2 className="text-base font-semibold sv-text">
+              XMLTV & Višestruki EPG Izvori (.xml / .xml.gz)
             </h2>
-            <p className="text-xs text-slate-400">
-              Učitajte XMLTV URL adresu ili lokalnu .xml datoteku s TV rasporedom uživo ({epgPrograms.length} emisija u memoriji).
+            <p className="text-xs sv-text-muted">
+              Primarni EPG liste (<span className="font-mono sv-text-secondary">xmltv.php?...&amp;type=xml_plus</span>) ima prednost, a za svaki kanal automatski se odabire najpotpuniji EPG izvor ({matchedLiveCount}/{liveChannels.length} TV kanala upareno · {epgPrograms.length} emisija).
             </p>
           </div>
 
-          <label className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0">
-            <FileUp className="w-4 h-4 text-blue-400" />
-            Učitaj lokalni XMLTV (.xml)
-            <input
-              type="file"
-              accept=".xml,.xmltv"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  setEpgError(null);
-                  onUploadXmltvFile(file).catch((err) =>
-                    setEpgError(
-                      err instanceof Error ? err.message : 'Neuspješno čitanje XMLTV datoteke.',
-                    ),
-                  );
-                }
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0">
+              <FileUp className="w-4 h-4 sv-accent-text" />
+              Učitaj XMLTV (.xml / .xml.gz)
+              <input
+                type="file"
+                accept=".xml,.xmltv,.gz,.xml.gz"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    setEpgError(null);
+                    onUploadXmltvFile(file).catch((err) =>
+                      setEpgError(
+                        err instanceof Error ? err.message : 'Neuspješno čitanje XMLTV datoteke.',
+                      ),
+                    );
+                    e.target.value = '';
+                  }
+                }}
+              />
+            </label>
+
+            <button
+              type="button"
+              disabled={isLoadingEpg || (epgSources.length === 0 && !defaultEpgUrl)}
+              onClick={() => {
+                setEpgError(null);
+                onRefreshAllEpgSources().catch((err) =>
+                  setEpgError(
+                    err instanceof Error ? err.message : 'Osvježavanje EPG izvora nije uspjelo.',
+                  ),
+                );
               }}
-            />
-          </label>
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingEpg ? 'animate-spin' : ''}`} />
+              Osvježi sve EPG izvore
+            </button>
+          </div>
         </div>
 
-        <form onSubmit={handleLoadUrl} className="flex flex-col sm:flex-row gap-3">
+        {/* Add additional EPG source form */}
+        <form onSubmit={handleAddUrl} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <input
+            type="text"
+            value={epgNameInput}
+            onChange={(e) => setEpgNameInput(e.target.value)}
+            placeholder="Naziv EPG izvora (npr. Hrvatski EPG)"
+            className="sm:col-span-3 sv-surface-alt border rounded-lg px-3 py-2 text-sm sv-text placeholder:opacity-60 outline-none"
+          />
           <input
             type="url"
-            value={epgInput}
-            onChange={(e) => setEpgInput(e.target.value)}
-            placeholder="https://primjer.hr/epg/guide.xml"
-            className="flex-1 bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg px-3.5 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 outline-none"
+            required
+            value={epgUrlInput}
+            onChange={(e) => setEpgUrlInput(e.target.value)}
+            placeholder="https://primjer.hr/epg/guide.xml.gz"
+            className="sm:col-span-7 sv-surface-alt border rounded-lg px-3.5 py-2 text-sm font-mono sv-text placeholder:opacity-60 outline-none"
           />
           <button
             type="submit"
             disabled={isLoadingEpg}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <RefreshCw className={`w-4 h-4 ${isLoadingEpg ? 'animate-spin' : ''}`} />
-            {isLoadingEpg ? 'Učitavanje...' : 'Dohvati XMLTV EPG'}
+            <Plus className="w-4 h-4" />
+            Dodaj EPG
           </button>
         </form>
 
-        {epgError && <p className="text-xs text-red-400">{epgError}</p>}
+        {/* Configured EPG Sources List */}
+        {epgSources.length > 0 && (
+          <div className="sv-surface-alt border rounded-xl divide-y sv-border">
+            <div className="px-4 py-2.5 flex items-center justify-between text-xs sv-text-muted">
+              <span className="font-semibold sv-text-secondary">
+                Aktivni EPG izvori ({epgSources.filter((s) => s.enabled).length}/{epgSources.length})
+              </span>
+              <span>Automatski odabir najboljeg izvora po kanalu</span>
+            </div>
+            {epgSources.map((src) => {
+              const isRowLoading = refreshingSourceId === src.id;
+              return (
+                <div
+                  key={src.id}
+                  className={`px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    src.enabled ? '' : 'opacity-60'
+                  }`}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium sv-text truncate">
+                        {src.name}
+                      </span>
+                      {src.isPrimary && (
+                        <span className="text-[11px] font-semibold sv-accent-text">
+                          · Primarni EPG
+                        </span>
+                      )}
+                      {src.kind === 'playlist_primary' && !src.isPrimary && (
+                        <span className="text-[11px] sv-text-muted">· EPG s liste</span>
+                      )}
+                      {src.kind === 'file' && (
+                        <span className="text-[11px] sv-text-muted">· Lokalna datoteka</span>
+                      )}
+                    </div>
+                    {src.url && (
+                      <div className="text-[11px] font-mono sv-text-muted truncate max-w-2xl">
+                        {src.url}
+                      </div>
+                    )}
+                    <div className="text-[11px] sv-text-muted tabular-nums">
+                      {src.programCount} emisija
+                      {src.lastFetchedIso
+                        ? ` · Osvježeno ${new Date(src.lastFetchedIso).toLocaleTimeString('hr-HR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}`
+                        : ''}
+                      {src.errorMsg && (
+                        <span className="text-red-600 dark:text-red-400"> · {src.errorMsg}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!src.isPrimary && (
+                      <button
+                        type="button"
+                        onClick={() => onSetPrimaryEpgSource(src.id)}
+                        title="Postavi kao primarni EPG"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium sv-surface sv-hover border sv-border-strong sv-text-secondary rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Star className="w-3 h-3 text-amber-500 dark:text-amber-400" />
+                        Postavi primarni
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={src.enabled}
+                      onClick={() => onToggleEpgSource(src.id)}
+                      title={src.enabled ? 'Onemogući ovaj EPG izvor' : 'Omogući ovaj EPG izvor'}
+                      className={`inline-flex items-center gap-2 px-2.5 py-1.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        src.enabled
+                          ? 'bg-emerald-500/15 border-emerald-600/60 text-emerald-700 dark:text-emerald-300'
+                          : 'sv-surface border sv-border-strong sv-text-muted'
+                      }`}
+                    >
+                      <span
+                        className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                          src.enabled ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                            src.enabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                      <span>{src.enabled ? 'Omogućen' : 'Onemogućen'}</span>
+                    </button>
+
+                    {src.url && (
+                      <button
+                        type="button"
+                        disabled={isLoadingEpg}
+                        onClick={() => {
+                          setEpgError(null);
+                          setRefreshingSourceId(src.id);
+                          onRefreshEpgSource(src.id)
+                            .catch((err) =>
+                              setEpgError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Osvježavanje EPG izvora nije uspjelo.',
+                              ),
+                            )
+                            .finally(() => setRefreshingSourceId(null));
+                        }}
+                        aria-label="Osvježi EPG izvor"
+                        className="p-1.5 rounded-md sv-surface sv-hover border sv-text-secondary disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isRowLoading ? 'animate-spin' : ''}`}
+                        />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteEpgSource(src.id)}
+                      aria-label="Obriši EPG izvor"
+                      className="p-1.5 rounded-md sv-surface hover:bg-red-500/15 border sv-text-muted hover:text-red-600 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="relative">
+          <Search className="w-4 h-4 sv-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={epgSearch}
+            onChange={(e) => {
+              setEpgSearch(e.target.value);
+              setVisibleChannels(50);
+            }}
+            placeholder="Pretraži TV kanal, naziv emisije ili EPG izvor..."
+            className="w-full sv-surface-alt border rounded-lg pl-9 pr-3 py-2 text-sm sv-text placeholder:opacity-60 outline-none"
+          />
+        </div>
+
+        {epgError && <p className="text-xs text-red-600 dark:text-red-400">{epgError}</p>}
       </div>
 
       {selectedProgram && (
-        <div className="bg-[#121824] border border-slate-700 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="sv-surface border sv-border-strong rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
-            <div className="text-xs text-blue-400 tabular-nums">
+            <div className="text-xs sv-accent-text tabular-nums">
               {selectedProgram.channelName || selectedProgram.channelId} ·{' '}
               {formatHour(selectedProgram.startMs)} – {formatHour(selectedProgram.stopMs)}
               {selectedProgram.category ? ` · ${selectedProgram.category}` : ''}
+              {selectedProgram.epgSourceName ? ` · ${selectedProgram.epgSourceName}` : ''}
             </div>
-            <h3 className="text-sm font-semibold text-slate-100">{selectedProgram.title}</h3>
-            <p className="text-xs text-slate-300 leading-relaxed">
+            <h3 className="text-sm font-semibold sv-text">{selectedProgram.title}</h3>
+            <p className="text-xs sv-text-secondary leading-relaxed">
               {selectedProgram.description || 'Nema dodatnog opisa emisije.'}
             </p>
           </div>
           <button
             type="button"
             onClick={() => setSelectedProgram(null)}
-            className="px-3 py-1.5 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-lg whitespace-nowrap shrink-0"
+            className="px-3 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg whitespace-nowrap shrink-0"
           >
             Zatvori opis
           </button>
         </div>
       )}
 
-      <div className="bg-[#121824] border border-slate-800 rounded-xl overflow-hidden">
-        {groupedByChannel.length === 0 ? (
+      <div className="sv-surface border rounded-xl overflow-hidden">
+        {visibleRows.length === 0 ? (
           <div className="p-10 text-center space-y-2">
-            <Calendar className="w-7 h-7 text-slate-500 mx-auto" />
-            <h3 className="text-sm font-semibold text-slate-200">
+            <Calendar className="w-7 h-7 sv-text-muted mx-auto" />
+            <h3 className="text-sm font-semibold sv-text-secondary">
               Nema učitanih EPG podataka
             </h3>
-            <p className="text-xs text-slate-400 max-w-md mx-auto">
-              Unesite XMLTV URL, učitajte M3U listu s ugrađenim url-tvg atributom ili pokrenite testne streamove u pregledu TV Uživo.
+            <p className="text-xs sv-text-muted max-w-md mx-auto">
+              Dodajte XMLTV URL (.xml / .xml.gz) ili učitajte M3U / Xtream listu s automatskim xml_plus vodičem.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-slate-800">
-            {groupedByChannel.map((row, idx) => {
-              const now = Date.now();
-              return (
+          <>
+            <div className="divide-y sv-border">
+              {visibleRows.map((row, idx) => {
+                const pStage = piconStageByKey[row.key] || 'direct';
+                const piconSrc =
+                  pStage === 'none'
+                    ? undefined
+                    : resolvePiconImageSrc(row.piconRaw, pStage === 'proxy');
+
+                return (
                 <div
-                  key={`${row.label}_${idx}`}
+                  key={`${row.key}_${idx}`}
                   className="grid grid-cols-1 md:grid-cols-12 gap-3 p-4 items-center"
                 >
-                  <div className="md:col-span-3 flex items-center justify-between gap-2 pr-2">
-                    <span className="text-sm font-medium text-slate-100 truncate">
-                      {row.label}
-                    </span>
+                  <div className="md:col-span-3 flex items-center justify-between gap-2.5 pr-1">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-lg sv-surface-alt border sv-border p-0.5 flex items-center justify-center shrink-0 overflow-hidden bg-black/35">
+                        {piconSrc ? (
+                          <img
+                            src={piconSrc}
+                            alt={row.label}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            onError={() => {
+                              setPiconStageByKey((prev) => {
+                                if (
+                                  pStage === 'direct' &&
+                                  row.piconRaw &&
+                                  /^https?:\/\//i.test(row.piconRaw)
+                                ) {
+                                  const proxyUrl = resolvePiconImageSrc(row.piconRaw, true);
+                                  if (proxyUrl && proxyUrl !== piconSrc) {
+                                    return { ...prev, [row.key]: 'proxy' };
+                                  }
+                                }
+                                return { ...prev, [row.key]: 'none' };
+                              });
+                            }}
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <Tv className="w-4 h-4 sv-text-muted" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium sv-text truncate">
+                          {row.label}
+                        </div>
+                        {row.chosenSourceName && (
+                          <div className="text-[11px] sv-text-muted truncate">
+                            {row.isPrimarySource ? 'Primarni: ' : 'Auto odabir: '}
+                            {row.chosenSourceName}
+                          </div>
+                        )}
+                      </div>
+                    </div>
                     {row.channelObj && (
                       <button
                         type="button"
                         onClick={() => onTuneChannel(row.channelObj!)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-blue-600/15 hover:bg-blue-600/25 text-blue-300 rounded-md transition-colors whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium sv-accent-soft rounded-md transition-colors whitespace-nowrap shrink-0"
                       >
                         <Play className="w-3 h-3" />
                         Gledaj
@@ -194,7 +543,7 @@ export function EpgGuideView({
 
                   <div className="md:col-span-9 flex items-stretch gap-2 overflow-x-auto pb-1">
                     {row.programs.length === 0 ? (
-                      <span className="text-xs text-slate-500">
+                      <span className="text-xs sv-text-muted">
                         Nema rasporeda za ovaj kanal
                       </span>
                     ) : (
@@ -207,19 +556,21 @@ export function EpgGuideView({
                             onClick={() => setSelectedProgram(prog)}
                             className={`text-left min-w-[200px] max-w-[260px] p-2.5 rounded-lg border transition-colors shrink-0 ${
                               isLive
-                                ? 'bg-blue-600/15 border-blue-500/50 text-slate-100'
-                                : 'bg-[#0B0F17] border-slate-800 hover:border-slate-700 text-slate-300'
+                                ? 'sv-accent-soft sv-border-strong'
+                                : 'sv-surface-alt sv-hover'
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 tabular-nums">
+                            <div className="flex items-center justify-between gap-2 text-[11px] sv-text-muted tabular-nums">
                               <span>
                                 {formatHour(prog.startMs)} – {formatHour(prog.stopMs)}
                               </span>
                               {isLive && (
-                                <span className="text-emerald-400 font-semibold">UŽIVO</span>
+                                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                  UŽIVO
+                                </span>
                               )}
                             </div>
-                            <div className="text-xs font-medium text-slate-100 truncate mt-1">
+                            <div className="text-xs font-medium sv-text truncate mt-1">
                               {prog.title}
                             </div>
                           </button>
@@ -228,9 +579,22 @@ export function EpgGuideView({
                     )}
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+
+            {groupedByChannel.length > visibleRows.length && (
+              <div className="p-4 border-t sv-border text-center">
+                <button
+                  type="button"
+                  onClick={() => setVisibleChannels((prev) => prev + 50)}
+                  className="px-4 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg transition-colors"
+                >
+                  Prikaži još kanala ({groupedByChannel.length - visibleRows.length} preostalo)
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

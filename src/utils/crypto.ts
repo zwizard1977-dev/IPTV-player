@@ -125,3 +125,61 @@ export async function sha256ShortFingerprint(value: string): Promise<string> {
     .toUpperCase();
   return hex;
 }
+
+async function derivePinHashBase64(pin: string, saltBytes: Uint8Array): Promise<string> {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(pin),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits'],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: toArrayBuffer(saltBytes),
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    256,
+  );
+  return toBase64(new Uint8Array(bits));
+}
+
+export async function hashPlaylistPin(
+  pin: string,
+): Promise<{ hash: string; salt: string; updatedIso: string }> {
+  const clean = pin.trim();
+  if (clean.length < 4) {
+    throw new Error('PIN mora imati najmanje 4 znaka.');
+  }
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await derivePinHashBase64(clean, saltBytes);
+  return {
+    hash,
+    salt: toBase64(saltBytes),
+    updatedIso: new Date().toISOString(),
+  };
+}
+
+export async function verifyPlaylistPin(
+  pin: string,
+  stored: { hash: string; salt: string },
+): Promise<boolean> {
+  const clean = pin.trim();
+  if (!clean || !stored.hash || !stored.salt) return false;
+  try {
+    const saltBytes = fromBase64(stored.salt);
+    const candidate = await derivePinHashBase64(clean, saltBytes);
+    if (candidate.length !== stored.hash.length) return false;
+    let diff = 0;
+    for (let i = 0; i < candidate.length; i += 1) {
+      diff |= candidate.charCodeAt(i) ^ stored.hash.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}

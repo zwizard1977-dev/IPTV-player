@@ -28,6 +28,9 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      target: ['es2018', 'chrome64', 'safari12'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

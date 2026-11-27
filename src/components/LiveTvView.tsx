@@ -1,92 +1,142 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Calendar,
   ChevronRight,
   Clapperboard,
   Download,
   ExternalLink,
   Film,
+  Link2,
+  Lock,
+  Palette,
+  Play,
+  Radio,
+  RefreshCw,
   Search,
+  Server,
   Star,
   Tv,
+  Unlock,
+  User,
   X,
 } from 'lucide-react';
 import type {
+  ActorProfile,
   Channel,
+  DecoderMode,
   EpgProgram,
+  EpgSource,
   ImdbMetadata,
-  PlayerEngine,
+  PlaylistSource,
   StreamFormat,
+  UiThemeId,
 } from '../types/iptv';
+import {
+  buildEpgIndex,
+  getEpgPiconForChannel,
+  resolveChannelPicon,
+  resolvePiconImageSrc,
+  selectBestEpgForChannel,
+} from '../utils/epgMatcher';
 import {
   CATEGORY_ORDER,
   detectContentType,
+  isAdultContent,
   normalizeChannelCategory,
 } from '../utils/m3uParser';
 import { VideoPlayer } from './VideoPlayer';
 
 interface LiveTvViewProps {
   mode: 'live' | 'vod' | 'series';
+  sources: PlaylistSource[];
+  selectedSourceId: string;
+  unlockedSourceIds: string[];
+  isRefreshingSource?: boolean;
   channels: Channel[];
   epgPrograms: EpgProgram[];
+  epgSources: EpgSource[];
   activeChannel: Channel | null;
   favorites: string[];
   preferredFormat: StreamFormat;
-  playerEngine: PlayerEngine;
+  decoderMode: DecoderMode;
+  prefer4k: boolean;
+  uiTheme: UiThemeId;
   useStreamProxy: boolean;
+  hideAdultContent: boolean;
+  onSelectSource: (sourceId: string) => void;
+  onUnlockSource: (sourceId: string, pin: string) => Promise<boolean>;
+  onLockSource: (sourceId: string) => void;
+  onRefreshSelectedSource: (sourceId: string) => void;
   onSelectChannel: (channel: Channel) => void;
   onToggleFavorite: (channelId: string) => void;
   onToggleProxy: () => void;
-  onToggleEngine: () => void;
+  onCycleTheme: () => void;
   onLoadTestStreams: () => void;
-  onOpenEpgTab: () => void;
   onOpenSourcesTab: () => void;
-  onOpenFlutterTab: () => void;
 }
 
-function findNowNext(channel: Channel | null, programs: EpgProgram[]) {
-  if (!channel || programs.length === 0) return { current: null, next: null };
-  const now = Date.now();
-  const keyId = (channel.tvgId || '').toLowerCase();
-  const keyName = (channel.tvgName || channel.name).toLowerCase();
-
-  const matching = programs
-    .filter((p) => {
-      const pId = p.channelId.toLowerCase();
-      const pName = (p.channelName || '').toLowerCase();
-      return (keyId && pId === keyId) || pId === keyName || (pName && pName === keyName);
-    })
-    .sort((a, b) => a.startMs - b.startMs);
-
-  const current = matching.find((p) => now >= p.startMs && now < p.stopMs) || null;
-  const next = matching.find((p) => p.startMs >= (current ? current.stopMs : now)) || null;
-  return { current, next };
+function formatSourceCompactMeta(src: PlaylistSource): string | null {
+  const parts: string[] = [];
+  if (src.expDateIso === 'unlimited') {
+    parts.push('Neograničeno');
+  } else if (src.expDateIso) {
+    const ms = Date.parse(src.expDateIso);
+    if (!Number.isNaN(ms)) {
+      parts.push(`Do ${new Date(ms).toLocaleDateString('hr-HR')}`);
+    }
+  }
+  if (typeof src.maxConnections === 'number') {
+    parts.push(
+      src.maxConnections === 0 ? 'Neogr. kor.' : `${src.maxConnections} kor.`,
+    );
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 export function LiveTvView({
   mode,
+  sources,
+  selectedSourceId,
+  unlockedSourceIds,
+  isRefreshingSource = false,
   channels,
   epgPrograms,
+  epgSources,
   activeChannel,
   favorites,
   preferredFormat,
-  playerEngine,
+  decoderMode,
+  prefer4k,
+  uiTheme,
   useStreamProxy,
+  hideAdultContent,
+  onSelectSource,
+  onUnlockSource,
+  onLockSource,
+  onRefreshSelectedSource,
   onSelectChannel,
   onToggleFavorite,
   onToggleProxy,
-  onToggleEngine,
+  onCycleTheme,
   onLoadTestStreams,
-  onOpenEpgTab,
   onOpenSourcesTab,
-  onOpenFlutterTab,
 }: LiveTvViewProps) {
   const [search, setSearch] = useState('');
   const [openedGroup, setOpenedGroup] = useState<string | null>('Sve');
+  const [mobilePane, setMobilePane] = useState<'categories' | 'channels'>('channels');
+  const [visibleCount, setVisibleCount] = useState(80);
+  const [piconStages, setPiconStages] = useState<
+    Record<string, 'direct' | 'proxy' | 'epg' | 'none'>
+  >({});
   const [failedLogos, setFailedLogos] = useState<Record<string, boolean>>({});
+  const [posterCache, setPosterCache] = useState<Record<string, string | null>>({});
+  const fetchedPosterIdsRef = useRef<Set<string>>(new Set());
   const [imdbMeta, setImdbMeta] = useState<ImdbMetadata | null>(null);
   const [imdbLoading, setImdbLoading] = useState(false);
   const [posterError, setPosterError] = useState(false);
+  const [selectedActorName, setSelectedActorName] = useState<string | null>(null);
+  const [actorProfile, setActorProfile] = useState<ActorProfile | null>(null);
+  const [actorLoading, setActorLoading] = useState(false);
+  const [actorPhotoError, setActorPhotoError] = useState(false);
   const [seriesInfoFallback, setSeriesInfoFallback] = useState<{
     plot?: string;
     cover?: string;
@@ -96,6 +146,30 @@ export function LiveTvView({
     director?: string;
     releaseDate?: string;
   } | null>(null);
+  const [epgClockTick, setEpgClockTick] = useState(() => Math.floor(Date.now() / 60000));
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [epgOverlayOpen, setEpgOverlayOpen] = useState(false);
+  const leftEpgCardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (mode !== 'live' || !activeChannel) {
+      setEpgOverlayOpen(false);
+    }
+  }, [activeChannel, mode]);
+
+  useEffect(() => {
+    setPinInput('');
+    setPinError(null);
+  }, [selectedSourceId]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setEpgClockTick(Math.floor(Date.now() / 60000));
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const handleSeriesInfoLoaded = useCallback(
     (
@@ -135,6 +209,13 @@ export function LiveTvView({
       .then((meta) => {
         if (!cancelled) {
           setImdbMeta(meta);
+          if (meta?.posterUrl && activeChannel) {
+            fetchedPosterIdsRef.current.add(activeChannel.id);
+            setPosterCache((prev) => ({
+              ...prev,
+              [activeChannel.id]: meta.posterUrl || null,
+            }));
+          }
         }
       })
       .catch(() => {
@@ -149,26 +230,126 @@ export function LiveTvView({
     };
   }, [activeChannel?.id, activeChannel?.name, mode]);
 
+  useEffect(() => {
+    setSelectedActorName(null);
+    setActorProfile(null);
+  }, [activeChannel?.id, mode]);
+
+  useEffect(() => {
+    if (!selectedActorName) {
+      setActorProfile(null);
+      setActorLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setActorLoading(true);
+    setActorPhotoError(false);
+    setActorProfile(null);
+
+    fetch(`/api/iptv/imdb-actor?name=${encodeURIComponent(selectedActorName)}`)
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const json = (await res.json()) as { profile?: ActorProfile | null };
+        return json.profile || null;
+      })
+      .then((profile) => {
+        if (!cancelled) setActorProfile(profile);
+      })
+      .catch(() => {
+        if (!cancelled) setActorProfile(null);
+      })
+      .finally(() => {
+        if (!cancelled) setActorLoading(false);
+      });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedActorName(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selectedActorName]);
+
+  const visibleSources = useMemo(() => {
+    if (!hideAdultContent) return sources;
+    return sources.filter((s) => !isAdultContent(s.name, '', s.url));
+  }, [hideAdultContent, sources]);
+
+  const hiddenSourceIdsSet = useMemo(() => {
+    if (!hideAdultContent) return new Set<string>();
+    return new Set(
+      sources.filter((s) => isAdultContent(s.name, '', s.url)).map((s) => s.id),
+    );
+  }, [hideAdultContent, sources]);
+
   const categorizedChannels = useMemo(() => {
-    return channels.map((c) => {
-      const contentType = c.contentType || detectContentType(c.group, c.url, c.name);
-      return {
-        ...c,
-        contentType,
-        group: normalizeChannelCategory(
-          c.group,
-          c.name,
-          c.url,
-          contentType === 'vod',
-          contentType === 'series',
-        ),
-      };
-    });
-  }, [channels]);
+    return channels
+      .filter((c) => {
+        if (!hideAdultContent) return true;
+        if (hiddenSourceIdsSet.has(c.sourceId)) return false;
+        return !isAdultContent(c.name, c.group, c.url);
+      })
+      .map((c) => {
+        const contentType = c.contentType || detectContentType(c.group, c.url, c.name);
+        return {
+          ...c,
+          contentType,
+          group: normalizeChannelCategory(
+            c.group,
+            c.name,
+            c.url,
+            contentType === 'vod',
+            contentType === 'series',
+          ),
+        };
+      });
+  }, [channels, hiddenSourceIdsSet, hideAdultContent]);
+
+  const lockedSourceIdsSet = useMemo(
+    () =>
+      new Set(
+        visibleSources
+          .filter((s) => s.isLocked && !unlockedSourceIds.includes(s.id))
+          .map((s) => s.id),
+      ),
+    [unlockedSourceIds, visibleSources],
+  );
+
+  const sourceScopedChannels = useMemo(() => {
+    const unlockedOnly = categorizedChannels.filter(
+      (c) => !lockedSourceIdsSet.has(c.sourceId),
+    );
+    if (!selectedSourceId || selectedSourceId === 'all') return unlockedOnly;
+    return unlockedOnly.filter((c) => c.sourceId === selectedSourceId);
+  }, [categorizedChannels, lockedSourceIdsSet, selectedSourceId]);
 
   const scopeChannels = useMemo(() => {
-    return categorizedChannels.filter((c) => c.contentType === mode);
-  }, [categorizedChannels, mode]);
+    return sourceScopedChannels.filter((c) => c.contentType === mode);
+  }, [mode, sourceScopedChannels]);
+
+  const groupedSources = useMemo(() => {
+    const stalker = visibleSources.filter((s) => s.sourceType === 'stalker');
+    const xtream = visibleSources.filter((s) => s.sourceType === 'xtream');
+    const m3u = visibleSources.filter(
+      (s) => s.sourceType === 'm3u_url' || s.sourceType === 'm3u_file',
+    );
+    return { stalker, xtream, m3u };
+  }, [visibleSources]);
+
+  const activeSourceObj = useMemo(
+    () =>
+      selectedSourceId !== 'all'
+        ? visibleSources.find((s) => s.id === selectedSourceId)
+        : undefined,
+    [selectedSourceId, visibleSources],
+  );
+
+  const isSelectedSourceLocked = Boolean(
+    activeSourceObj && lockedSourceIdsSet.has(activeSourceObj.id),
+  );
 
   const groups = useMemo(() => {
     const counts = new Map<string, number>();
@@ -190,17 +371,28 @@ export function LiveTvView({
     return { list, sortedGroups, counts };
   }, [scopeChannels]);
 
+  const favoritesSet = useMemo(() => new Set(favorites), [favorites]);
+
+  const favoriteCount = useMemo(
+    () => scopeChannels.filter((c) => favoritesSet.has(c.id)).length,
+    [favoritesSet, scopeChannels],
+  );
+
   const activeOpenedGroup = useMemo(() => {
     if (!openedGroup) return null;
     if (groups.list.includes(openedGroup)) return openedGroup;
     return 'Sve';
   }, [groups.list, openedGroup]);
 
+  useEffect(() => {
+    setVisibleCount(80);
+  }, [activeOpenedGroup, mode, search, selectedSourceId]);
+
   const filteredChannels = useMemo(() => {
     if (!activeOpenedGroup) return [];
     const q = search.trim().toLowerCase();
     return scopeChannels.filter((c) => {
-      if (activeOpenedGroup === 'Favoriti' && !favorites.includes(c.id)) return false;
+      if (activeOpenedGroup === 'Favoriti' && !favoritesSet.has(c.id)) return false;
       if (
         activeOpenedGroup !== 'Sve' &&
         activeOpenedGroup !== 'Favoriti' &&
@@ -211,11 +403,180 @@ export function LiveTvView({
       if (!q) return true;
       return c.name.toLowerCase().includes(q) || c.group.toLowerCase().includes(q);
     });
-  }, [activeOpenedGroup, favorites, scopeChannels, search]);
+  }, [activeOpenedGroup, favoritesSet, scopeChannels, search]);
 
-  const { current: currentProgram, next: nextProgram } = useMemo(
-    () => findNowNext(activeChannel, epgPrograms),
-    [activeChannel, epgPrograms],
+  const visibleChannels = useMemo(
+    () => filteredChannels.slice(0, visibleCount),
+    [filteredChannels, visibleCount],
+  );
+
+  const epgIndex = useMemo(
+    () => buildEpgIndex(epgPrograms, epgSources),
+    [epgPrograms, epgSources],
+  );
+
+  const bestActiveEpg = useMemo(
+    () => selectBestEpgForChannel(activeChannel, epgIndex),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeChannel, epgIndex, epgClockTick],
+  );
+  const currentProgram = bestActiveEpg.current;
+  const nextProgram = bestActiveEpg.next;
+  const activeEpgSourceName = bestActiveEpg.sourceName;
+
+  const nextFourPrograms = useMemo(() => {
+    const nowMs = Date.now();
+    const threshold = currentProgram ? currentProgram.stopMs - 60_000 : nowMs;
+    const list = bestActiveEpg.programs
+      .filter((p) => p.id !== currentProgram?.id && p.startMs >= threshold)
+      .sort((a, b) => a.startMs - b.startMs);
+    if (list.length > 0) return list.slice(0, 4);
+    return nextProgram ? [nextProgram] : [];
+  }, [bestActiveEpg.programs, currentProgram, nextProgram]);
+
+  const epgOverlayPrograms = useMemo(() => {
+    const nowMs = Date.now();
+    const threshold = currentProgram ? currentProgram.stopMs - 60_000 : nowMs;
+    const upcoming = bestActiveEpg.programs
+      .filter((p) => p.id !== currentProgram?.id && p.startMs >= threshold)
+      .sort((a, b) => a.startMs - b.startMs);
+    if (currentProgram) return [currentProgram, ...upcoming];
+    if (upcoming.length > 0) return upcoming;
+    return nextProgram ? [nextProgram] : [];
+  }, [bestActiveEpg.programs, currentProgram, nextProgram]);
+
+  const handleStepChannel = useCallback(
+    (delta: -1 | 1) => {
+      const pool = filteredChannels.length > 0 ? filteredChannels : scopeChannels;
+      if (pool.length === 0) return;
+      const idx = activeChannel ? pool.findIndex((c) => c.id === activeChannel.id) : -1;
+      const nextIdx =
+        idx === -1 ? 0 : (idx + delta + pool.length) % pool.length;
+      onSelectChannel(pool[nextIdx]);
+    },
+    [activeChannel, filteredChannels, onSelectChannel, scopeChannels],
+  );
+
+  const currentProgramTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (epgPrograms.length === 0 || visibleChannels.length === 0) return map;
+    const now = Date.now();
+    for (const ch of visibleChannels) {
+      const best = selectBestEpgForChannel(ch, epgIndex, now);
+      if (best.current?.title) {
+        map.set(ch.id, best.current.title);
+      }
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleChannels, epgIndex, epgPrograms.length, epgClockTick]);
+
+  useEffect(() => {
+    if (mode !== 'vod' && mode !== 'series') return;
+    const candidates = filteredChannels
+      .slice(0, 20)
+      .filter((ch) => !ch.logo && !fetchedPosterIdsRef.current.has(ch.id));
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    candidates.forEach((ch) => fetchedPosterIdsRef.current.add(ch.id));
+
+    const runBatches = async () => {
+      for (let i = 0; i < candidates.length; i += 4) {
+        if (cancelled) return;
+        const batch = candidates.slice(i, i + 4);
+        const results = await Promise.all(
+          batch.map(async (ch) => {
+            try {
+              const res = await fetch(
+                `/api/iptv/imdb-metadata?title=${encodeURIComponent(ch.name)}&type=${mode}&lite=1`,
+              );
+              if (!res.ok) return { id: ch.id, posterUrl: null as string | null };
+              const json = (await res.json()) as { metadata?: ImdbMetadata | null };
+              return { id: ch.id, posterUrl: json.metadata?.posterUrl || null };
+            } catch {
+              return { id: ch.id, posterUrl: null as string | null };
+            }
+          }),
+        );
+        if (cancelled) return;
+        setPosterCache((prev) => {
+          const next = { ...prev };
+          for (const item of results) {
+            next[item.id] = item.posterUrl;
+          }
+          return next;
+        });
+      }
+    };
+
+    runBatches();
+    return () => {
+      cancelled = true;
+    };
+  }, [filteredChannels, mode]);
+
+  const similarLocalChannels = useMemo(() => {
+    if (!activeChannel || (mode !== 'vod' && mode !== 'series')) return [];
+    const activeGenres = [
+      ...(imdbMeta?.genres || []),
+      ...(seriesInfoFallback?.genre ? seriesInfoFallback.genre.split(',') : []),
+      ...(activeChannel.genre ? activeChannel.genre.split(',') : []),
+    ]
+      .map((g) => g.trim().toLowerCase())
+      .filter((g) => g.length > 2);
+    const activeWords = activeChannel.name
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length > 3);
+
+    return scopeChannels
+      .filter((c) => c.id !== activeChannel.id)
+      .map((c) => {
+        let score = 0;
+        if (c.group === activeChannel.group) score += 3;
+        const hay = `${c.name} ${c.group} ${c.genre || ''} ${c.plot || ''}`.toLowerCase();
+        for (const g of activeGenres) {
+          if (hay.includes(g)) score += 4;
+        }
+        for (const w of activeWords) {
+          if (hay.includes(w)) score += 1;
+        }
+        if (
+          imdbMeta?.director &&
+          c.director &&
+          c.director.toLowerCase().includes(imdbMeta.director.toLowerCase())
+        ) {
+          score += 5;
+        }
+        return { channel: c, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map((item) => item.channel);
+  }, [activeChannel, imdbMeta?.director, imdbMeta?.genres, mode, scopeChannels, seriesInfoFallback?.genre]);
+
+  const findMatchingLibraryChannel = useCallback(
+    (titleToMatch: string): Channel | undefined => {
+      const normalized = titleToMatch
+        .toLowerCase()
+        .replace(/\([^)]*\)/g, ' ')
+        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!normalized) return undefined;
+      return categorizedChannels.find((c) => {
+        if (c.contentType !== 'vod' && c.contentType !== 'series') return false;
+        const cNorm = c.name
+          .toLowerCase()
+          .replace(/\([^)]*\)/g, ' ')
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        return cNorm === normalized || cNorm.includes(normalized) || normalized.includes(cNorm);
+      });
+    },
+    [categorizedChannels],
   );
 
   const sidebarTitle =
@@ -228,6 +589,77 @@ export function LiveTvView({
         ? 'Nema učitanih serija. Povežite Xtream račun (get_series) ili M3U listu sa serijama (npr. S01E01).'
         : 'Nema učitanih TV kanala. Dodajte M3U, Xtream ili Stalker izvor ili učitajte testne kanale.';
 
+  const themeLabelMap: Record<UiThemeId, string> = {
+    dark_studio: 'Studio',
+    oled_cinema: 'OLED',
+    emerald_tv: 'TV Zelena',
+  };
+
+  const resolveThumbForChannel = (ch: Channel) => {
+    const primaryRaw = ch.logo || posterCache[ch.id] || undefined;
+    const epgRaw = getEpgPiconForChannel(ch, epgIndex);
+    const stage = piconStages[ch.id] || 'direct';
+
+    if (stage === 'none') {
+      return { src: undefined, primaryRaw, epgRaw, stage };
+    }
+    if (stage === 'proxy') {
+      const target = primaryRaw || epgRaw;
+      return {
+        src: target ? resolvePiconImageSrc(target, true) : undefined,
+        primaryRaw,
+        epgRaw,
+        stage,
+      };
+    }
+    if (stage === 'epg') {
+      return {
+        src: epgRaw ? resolvePiconImageSrc(epgRaw, true) : undefined,
+        primaryRaw,
+        epgRaw,
+        stage,
+      };
+    }
+    const initialRaw = primaryRaw || epgRaw;
+    return {
+      src: initialRaw ? resolvePiconImageSrc(initialRaw, false) : undefined,
+      primaryRaw,
+      epgRaw,
+      stage,
+    };
+  };
+
+  const handleListPiconError = (
+    chId: string,
+    primaryRaw: string | undefined,
+    epgRaw: string | undefined,
+    currentStage: 'direct' | 'proxy' | 'epg' | 'none',
+  ) => {
+    setPiconStages((prev) => {
+      if (currentStage === 'direct') {
+        const initialRaw = primaryRaw || epgRaw;
+        if (initialRaw && /^https?:\/\//i.test(initialRaw)) {
+          const directUrl = resolvePiconImageSrc(initialRaw, false);
+          const proxyUrl = resolvePiconImageSrc(initialRaw, true);
+          if (proxyUrl && proxyUrl !== directUrl) {
+            return { ...prev, [chId]: 'proxy' };
+          }
+        }
+        if (epgRaw && epgRaw !== primaryRaw) {
+          return { ...prev, [chId]: 'epg' };
+        }
+        return { ...prev, [chId]: 'none' };
+      }
+      if (currentStage === 'proxy') {
+        if (epgRaw && epgRaw !== primaryRaw) {
+          return { ...prev, [chId]: 'epg' };
+        }
+        return { ...prev, [chId]: 'none' };
+      }
+      return { ...prev, [chId]: 'none' };
+    });
+  };
+
   const renderCategoryButton = (group: string, count: number) => {
     const isOpen = activeOpenedGroup === group;
     return (
@@ -236,21 +668,22 @@ export function LiveTvView({
         type="button"
         onClick={() => {
           setOpenedGroup(group);
+          setMobilePane('channels');
           setSearch('');
         }}
         aria-current={isOpen ? 'true' : undefined}
-        className={`w-full min-h-[40px] px-3 py-2 rounded-lg flex items-center justify-between gap-2 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+        className={`w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-between gap-2 text-left text-sm transition-colors ${
           isOpen
-            ? 'bg-blue-600 text-white font-medium'
-            : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+            ? 'sv-accent-bg font-medium'
+            : 'sv-text-secondary sv-hover'
         }`}
       >
         <span className="truncate">{group}</span>
         <span className="inline-flex items-center gap-1.5 shrink-0 tabular-nums text-xs">
-          <span className={isOpen ? 'text-blue-100' : 'text-slate-500'}>{count}</span>
+          <span className={isOpen ? 'text-white/85' : 'sv-text-muted'}>{count}</span>
           <ChevronRight
             className={`w-3.5 h-3.5 transition-transform ${
-              isOpen ? 'text-white translate-x-0.5' : 'text-slate-500'
+              isOpen ? 'text-white translate-x-0.5' : 'sv-text-muted'
             }`}
           />
         </span>
@@ -258,76 +691,361 @@ export function LiveTvView({
     );
   };
 
+  const activeChannelPiconRaw = resolveChannelPicon(activeChannel, epgIndex);
+  const activeChannelFallbackPiconRaw = getEpgPiconForChannel(activeChannel, epgIndex);
+  const activeChannelCardThumb = activeChannel ? resolveThumbForChannel(activeChannel) : null;
+
   return (
-    <div className="flex flex-col lg:flex-row gap-5 items-start">
-      {/* Left Master-Detail Browser: Categories/Groups on the left + Channels beside it when opened */}
-      <aside className="w-full lg:w-auto shrink-0 bg-[#121824] border border-slate-800 rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 max-h-[680px]">
-        {/* Column 1: Categories & Groups */}
-        <div className="w-full sm:w-[230px] xl:w-[245px] flex flex-col min-h-0 max-h-[300px] sm:max-h-[680px]">
-          <div className="px-3.5 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-100 whitespace-nowrap truncate">
-              {sidebarTitle}
-            </h2>
-            <span className="text-xs text-slate-400 tabular-nums shrink-0">
-              {groups.sortedGroups.length}
-            </span>
-          </div>
-
-          <nav
-            aria-label={sidebarTitle}
-            className="overflow-y-auto flex-1 p-2 space-y-1"
+    <div className="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
+      {/* Left Master-Detail Browser: order-2 on mobile/tablet so VideoPlayer is first, order-1 on desktop */}
+      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[680px]">
+        {/* Mobile pane switcher (< sm) */}
+        <div className="sm:hidden grid grid-cols-2 gap-1.5 p-2 sv-surface-alt border-b sv-border">
+          <button
+            type="button"
+            onClick={() => setMobilePane('categories')}
+            className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors ${
+              mobilePane === 'categories'
+                ? 'sv-accent-bg'
+                : 'sv-surface sv-text-secondary border sv-border'
+            }`}
           >
-            {renderCategoryButton('Sve', scopeChannels.length)}
-            {renderCategoryButton(
-              'Favoriti',
-              scopeChannels.filter((c) => favorites.includes(c.id)).length,
-            )}
+            Izvori i kategorije ({groups.sortedGroups.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (activeOpenedGroup === null) setOpenedGroup('Sve');
+              setMobilePane('channels');
+            }}
+            className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors ${
+              mobilePane === 'channels'
+                ? 'sv-accent-bg'
+                : 'sv-surface sv-text-secondary border sv-border'
+            }`}
+          >
+            {activeOpenedGroup || 'Kanali'} ({filteredChannels.length})
+          </button>
+        </div>
 
-            {groups.sortedGroups.length > 0 && (
-              <div className="pt-2 space-y-1">
-                <div className="px-3 py-1 text-[11px] font-medium text-slate-500">
-                  Kategorije
-                </div>
-                {groups.sortedGroups.map((group) =>
-                  renderCategoryButton(group, groups.counts.get(group) || 0),
+        {/* Column 1: Source Picker (Stalker / Xtream / M3U) + Categories */}
+        <div
+          className={`${
+            mobilePane === 'categories' ? 'flex' : 'hidden sm:flex'
+          } w-full sm:w-[240px] xl:w-[260px] flex-col min-h-0 max-h-[460px] sm:max-h-[680px]`}
+        >
+          {/* Source Selector Section */}
+          <div className="border-b sv-border flex flex-col">
+            <div className="px-3.5 py-2.5 border-b sv-border flex items-center justify-between gap-2 sv-surface-alt">
+              <span className="text-xs font-semibold sv-text whitespace-nowrap truncate">
+                Izbor izvora
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={onCycleTheme}
+                  title={`Promijeni izgled sučelja (trenutno: ${themeLabelMap[uiTheme]})`}
+                  aria-label="Promijeni temu sučelja"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded sv-surface border sv-border sv-text-secondary sv-hover whitespace-nowrap"
+                >
+                  <Palette className="w-3 h-3 sv-accent-text" />
+                  <span>{themeLabelMap[uiTheme]}</span>
+                </button>
+                {visibleSources.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSource('all')}
+                    className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                      selectedSourceId === 'all'
+                        ? 'sv-accent-bg border-transparent'
+                        : 'sv-surface sv-border sv-text-secondary sv-hover'
+                    }`}
+                  >
+                    Svi
+                  </button>
+                )}
+                {visibleSources.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isRefreshingSource}
+                    onClick={() => onRefreshSelectedSource(selectedSourceId)}
+                    title="Osvježi samo odabrani izvor"
+                    aria-label="Osvježi odabrani izvor"
+                    className="p-1.5 rounded sv-surface sv-hover border sv-border sv-text-secondary disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isRefreshingSource ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {visibleSources.length === 0 ? (
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="text-xs sv-text-muted">Nema izvora</span>
+                <button
+                  type="button"
+                  onClick={onOpenSourcesTab}
+                  className="text-xs font-medium sv-accent-text hover:opacity-80 whitespace-nowrap"
+                >
+                  + Dodaj
+                </button>
+              </div>
+            ) : (
+              <div className="max-h-[210px] overflow-y-auto p-2 space-y-2.5">
+                {groupedSources.stalker.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-2 flex items-center gap-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-300/90">
+                      <Radio className="w-3 h-3 shrink-0" />
+                      <span>Stalker Portal</span>
+                    </div>
+                    {groupedSources.stalker.map((src) => {
+                      const isActive = selectedSourceId === src.id;
+                      const isLocked = lockedSourceIdsSet.has(src.id);
+                      const compactMeta = isLocked ? 'Zaključano PIN-om' : formatSourceCompactMeta(src);
+                      return (
+                        <button
+                          key={src.id}
+                          type="button"
+                          onClick={() => onSelectSource(src.id)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                            isActive
+                              ? 'sv-accent-bg'
+                              : 'sv-text-secondary sv-hover'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              {src.isLocked &&
+                                (isLocked ? (
+                                  <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                                ) : (
+                                  <Unlock className="w-3 h-3 text-emerald-400 shrink-0" />
+                                ))}
+                              <span className="text-xs font-medium truncate">{src.name}</span>
+                            </span>
+                            <span
+                              className={`text-[11px] tabular-nums shrink-0 ${
+                                isActive ? 'text-white/85' : 'sv-text-muted'
+                              }`}
+                            >
+                              {isLocked ? 'PIN' : src.channelCount}
+                            </span>
+                          </div>
+                          {compactMeta && (
+                            <div
+                              className={`text-[10px] truncate tabular-nums mt-0.5 ${
+                                isActive ? 'text-white/80' : 'sv-text-muted'
+                              }`}
+                            >
+                              {compactMeta}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {groupedSources.xtream.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-2 flex items-center gap-1.5 text-[11px] font-semibold text-sky-600 dark:text-sky-300/90">
+                      <Server className="w-3 h-3 shrink-0" />
+                      <span>Xtream Codes</span>
+                    </div>
+                    {groupedSources.xtream.map((src) => {
+                      const isActive = selectedSourceId === src.id;
+                      const isLocked = lockedSourceIdsSet.has(src.id);
+                      const compactMeta = isLocked ? 'Zaključano PIN-om' : formatSourceCompactMeta(src);
+                      return (
+                        <button
+                          key={src.id}
+                          type="button"
+                          onClick={() => onSelectSource(src.id)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                            isActive
+                              ? 'sv-accent-bg'
+                              : 'sv-text-secondary sv-hover'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              {src.isLocked &&
+                                (isLocked ? (
+                                  <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                                ) : (
+                                  <Unlock className="w-3 h-3 text-emerald-400 shrink-0" />
+                                ))}
+                              <span className="text-xs font-medium truncate">{src.name}</span>
+                            </span>
+                            <span
+                              className={`text-[11px] tabular-nums shrink-0 ${
+                                isActive ? 'text-white/85' : 'sv-text-muted'
+                              }`}
+                            >
+                              {isLocked ? 'PIN' : src.channelCount}
+                            </span>
+                          </div>
+                          {compactMeta && (
+                            <div
+                              className={`text-[10px] truncate tabular-nums mt-0.5 ${
+                                isActive ? 'text-white/80' : 'sv-text-muted'
+                              }`}
+                            >
+                              {compactMeta}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {groupedSources.m3u.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-2 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-300/90">
+                      <Link2 className="w-3 h-3 shrink-0" />
+                      <span>M3U Liste</span>
+                    </div>
+                    {groupedSources.m3u.map((src) => {
+                      const isActive = selectedSourceId === src.id;
+                      const isLocked = lockedSourceIdsSet.has(src.id);
+                      const compactMeta = isLocked ? 'Zaključano PIN-om' : formatSourceCompactMeta(src);
+                      return (
+                        <button
+                          key={src.id}
+                          type="button"
+                          onClick={() => onSelectSource(src.id)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                            isActive
+                              ? 'sv-accent-bg'
+                              : 'sv-text-secondary sv-hover'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              {src.isLocked &&
+                                (isLocked ? (
+                                  <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                                ) : (
+                                  <Unlock className="w-3 h-3 text-emerald-400 shrink-0" />
+                                ))}
+                              <span className="text-xs font-medium truncate">{src.name}</span>
+                            </span>
+                            <span
+                              className={`text-[11px] tabular-nums shrink-0 ${
+                                isActive ? 'text-white/85' : 'sv-text-muted'
+                              }`}
+                            >
+                              {isLocked ? 'PIN' : src.channelCount}
+                            </span>
+                          </div>
+                          {compactMeta && (
+                            <div
+                              className={`text-[10px] truncate tabular-nums mt-0.5 ${
+                                isActive ? 'text-white/80' : 'sv-text-muted'
+                              }`}
+                            >
+                              {compactMeta}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             )}
-          </nav>
+          </div>
+
+          <div className="px-3.5 py-2.5 border-b sv-border flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold sv-text whitespace-nowrap truncate">
+              {activeSourceObj ? `${sidebarTitle} · ${activeSourceObj.name}` : sidebarTitle}
+            </h2>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {activeSourceObj?.isLocked && !isSelectedSourceLocked && (
+                <button
+                  type="button"
+                  onClick={() => onLockSource(activeSourceObj.id)}
+                  title="Ponovno zaključaj ovu listu"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium sv-surface-alt sv-hover border sv-border text-amber-600 dark:text-amber-300 rounded"
+                >
+                  <Lock className="w-3 h-3" />
+                  Zaključaj
+                </button>
+              )}
+              {!isSelectedSourceLocked && (
+                <span className="text-xs sv-text-muted tabular-nums shrink-0">
+                  {groups.sortedGroups.length}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {isSelectedSourceLocked ? (
+            <div className="p-4 text-xs sv-text-muted leading-relaxed">
+              Kategorije i kanali su skriveni dok ne otključate ovu listu PIN-om.
+            </div>
+          ) : (
+            <nav
+              aria-label={sidebarTitle}
+              className="overflow-y-auto flex-1 p-2 space-y-1"
+            >
+              {renderCategoryButton('Sve', scopeChannels.length)}
+              {renderCategoryButton('Favoriti', favoriteCount)}
+
+              {groups.sortedGroups.length > 0 && (
+                <div className="pt-2 space-y-1">
+                  <div className="px-3 py-1 text-[11px] font-medium sv-text-muted">
+                    Kategorije
+                  </div>
+                  {groups.sortedGroups.map((group) =>
+                    renderCategoryButton(group, groups.counts.get(group) || 0),
+                  )}
+                </div>
+              )}
+            </nav>
+          )}
         </div>
 
         {/* Column 2: Side Channel List for the opened category */}
-        {activeOpenedGroup !== null && (
-          <div className="w-full sm:flex-1 lg:w-[290px] xl:w-[315px] flex flex-col min-h-0 max-h-[400px] sm:max-h-[680px]">
-            <div className="p-3.5 border-b border-slate-800 space-y-3">
+        {!isSelectedSourceLocked && (activeOpenedGroup !== null || mobilePane === 'channels') && (
+          <div
+            className={`${
+              mobilePane === 'channels' ? 'flex' : 'hidden sm:flex'
+            } w-full sm:flex-1 lg:w-[290px] xl:w-[315px] flex-col min-h-0 max-h-[460px] sm:max-h-[680px]`}
+          >
+            <div className="p-3.5 border-b sv-border space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex items-baseline gap-2">
-                  <h3 className="text-sm font-semibold text-slate-100 truncate">
-                    {activeOpenedGroup}
+                  <h3 className="text-sm font-semibold sv-text truncate">
+                    {activeOpenedGroup || 'Sve'}
                   </h3>
-                  <span className="text-xs text-slate-400 tabular-nums shrink-0">
+                  <span className="text-xs sv-text-muted tabular-nums shrink-0">
                     {filteredChannels.length}
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setOpenedGroup(null)}
+                  onClick={() => {
+                    setOpenedGroup(null);
+                    setMobilePane('categories');
+                  }}
                   aria-label="Zatvori popis kanala"
                   title="Zatvori popis kanala"
-                  className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                  className="p-2 rounded-md sv-text-muted sv-hover transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-4 h-4 sv-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder={`Pretraži u "${activeOpenedGroup}"...`}
-                  className="w-full bg-[#0B0F17] border border-slate-800 focus:border-blue-500 rounded-lg pl-9 pr-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 outline-none transition-colors"
+                  placeholder={`Pretraži u "${activeOpenedGroup || 'Sve'}"...`}
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg pl-9 pr-3 py-2 text-sm sv-text placeholder:opacity-60 outline-none transition-colors"
                 />
               </div>
             </div>
@@ -335,24 +1053,24 @@ export function LiveTvView({
             <div className="overflow-y-auto divide-y divide-slate-800/70 flex-1">
               {filteredChannels.length === 0 ? (
                 <div className="p-6 text-center space-y-3">
-                  <p className="text-sm text-slate-400 leading-relaxed">
+                  <p className="text-sm sv-text-muted leading-relaxed">
                     {scopeChannels.length === 0
                       ? emptyMessage
-                      : `Nema stavki za traženi pojam u kategoriji "${activeOpenedGroup}".`}
+                      : `Nema stavki za traženi pojam u kategoriji "${activeOpenedGroup || 'Sve'}".`}
                   </p>
                   {scopeChannels.length === 0 && (
                     <div className="flex flex-wrap justify-center gap-2">
                       <button
                         type="button"
                         onClick={onOpenSourcesTab}
-                        className="px-3.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+                        className="px-3.5 py-2.5 text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
                       >
                         Dodaj izvor
                       </button>
                       <button
                         type="button"
                         onClick={onLoadTestStreams}
-                        className="px-3.5 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                        className="px-3.5 py-2.5 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
                       >
                         Testni streamovi
                       </button>
@@ -360,130 +1078,311 @@ export function LiveTvView({
                   )}
                 </div>
               ) : (
-                filteredChannels.map((ch) => {
-                  const isSelected = activeChannel?.id === ch.id;
-                  const isFav = favorites.includes(ch.id);
-                  return (
-                    <div
-                      key={ch.id}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onSelectChannel(ch);
-                        }
-                      }}
-                      className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[52px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:bg-slate-800/80 ${
-                        isSelected ? 'bg-blue-600/15' : 'hover:bg-slate-800/40'
-                      }`}
-                      onClick={() => onSelectChannel(ch)}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-8 h-8 rounded-lg bg-[#0B0F17] border border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
-                          {ch.logo && !failedLogos[ch.id] ? (
-                            <img
-                              src={ch.logo}
-                              alt={ch.name}
-                              referrerPolicy="no-referrer"
-                              className={`w-full h-full ${
-                                ch.contentType === 'vod' || ch.contentType === 'series'
-                                  ? 'object-cover'
-                                  : 'object-contain p-0.5'
-                              }`}
-                              onError={() =>
-                                setFailedLogos((prev) => ({ ...prev, [ch.id]: true }))
-                              }
-                            />
-                          ) : ch.contentType === 'series' ? (
-                            <Clapperboard className="w-4 h-4 text-amber-400" />
-                          ) : ch.contentType === 'vod' ? (
-                            <Film className="w-4 h-4 text-sky-400" />
-                          ) : (
-                            <Tv className="w-4 h-4 text-slate-500" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
+                <>
+                  {visibleChannels.map((ch) => {
+                    const isSelected = activeChannel?.id === ch.id;
+                    const isFav = favoritesSet.has(ch.id);
+                    const isMediaCatalog =
+                      ch.contentType === 'vod' || ch.contentType === 'series';
+                    const currentTitle = currentProgramTitleMap.get(ch.id) || null;
+                    const thumb = resolveThumbForChannel(ch);
+
+                    return (
+                      <div
+                        key={ch.id}
+                        data-channel-row="true"
+                        data-selected={isSelected ? 'true' : undefined}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectChannel(ch);
+                          } else if (e.key === 'ArrowRight') {
+                            const playerEl = document.getElementById('wizard-video-player');
+                            if (playerEl) {
+                              e.preventDefault();
+                              playerEl.focus();
+                            }
+                          } else if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            const nextEl = e.currentTarget.nextElementSibling as HTMLElement | null;
+                            if (nextEl && nextEl.dataset.channelRow === 'true') nextEl.focus();
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            const prevEl = e.currentTarget.previousElementSibling as HTMLElement | null;
+                            if (prevEl && prevEl.dataset.channelRow === 'true') prevEl.focus();
+                          }
+                        }}
+                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[56px] transition-colors cursor-pointer ${
+                          isSelected ? 'sv-accent-soft' : 'sv-hover'
+                        }`}
+                        onClick={() => onSelectChannel(ch)}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
                           <div
-                            className={`text-sm font-medium truncate ${
-                              isSelected ? 'text-blue-300' : 'text-slate-100'
+                            className={`sv-surface-alt border sv-border flex items-center justify-center shrink-0 overflow-hidden bg-black/35 ${
+                              isMediaCatalog ? 'w-9 h-12 rounded-md' : 'w-10 h-10 rounded-lg p-1'
                             }`}
                           >
-                            {ch.name}
+                            {thumb.src ? (
+                              <img
+                                src={thumb.src}
+                                alt={ch.name}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className={`w-full h-full ${
+                                  isMediaCatalog ? 'object-cover' : 'object-contain'
+                                }`}
+                                onError={() =>
+                                  handleListPiconError(
+                                    ch.id,
+                                    thumb.primaryRaw,
+                                    thumb.epgRaw,
+                                    thumb.stage,
+                                  )
+                                }
+                              />
+                            ) : ch.contentType === 'series' ? (
+                              <Clapperboard className="w-4 h-4 text-amber-400" />
+                            ) : ch.contentType === 'vod' ? (
+                              <Film className="w-4 h-4 text-sky-400" />
+                            ) : (
+                              <Tv className="w-4 h-4 sv-text-muted" />
+                            )}
                           </div>
-                          <div className="text-xs text-slate-400 truncate">
-                            <span>{ch.group}</span>
-                            <span aria-hidden="true"> · </span>
-                            <span className="font-mono uppercase">{ch.format}</span>
+                          <div className="min-w-0">
+                            <div
+                              className={`text-sm font-medium truncate ${
+                                isSelected ? 'sv-accent-text' : 'sv-text'
+                              }`}
+                            >
+                              {ch.name}
+                            </div>
+                            {currentTitle && (
+                              <div className="text-xs sv-text-muted truncate">
+                                {currentTitle}
+                              </div>
+                            )}
                           </div>
                         </div>
-                      </div>
 
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFavorite(ch.id);
+                          }}
+                          aria-label={isFav ? 'Ukloni iz favorita' : 'Dodaj u favorite'}
+                          className={`p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-md transition-colors shrink-0 ${
+                            isFav
+                              ? 'text-amber-400 hover:opacity-80'
+                              : 'sv-text-muted hover:text-amber-400'
+                          }`}
+                        >
+                          <Star className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {filteredChannels.length > visibleChannels.length && (
+                    <div className="p-3 text-center">
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleFavorite(ch.id);
-                        }}
-                        aria-label={isFav ? 'Ukloni iz favorita' : 'Dodaj u favorite'}
-                        className={`p-2 rounded-md transition-colors shrink-0 ${
-                          isFav
-                            ? 'text-amber-400 hover:text-amber-300'
-                            : 'text-slate-600 hover:text-slate-300'
-                        }`}
+                        onClick={() => setVisibleCount((prev) => prev + 100)}
+                        className="w-full min-h-[44px] px-3 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors"
                       >
-                        <Star className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />
+                        Prikaži još (+
+                        {Math.min(100, filteredChannels.length - visibleChannels.length)} od{' '}
+                        {filteredChannels.length - visibleChannels.length} preostalih)
                       </button>
                     </div>
-                  );
-                })
+                  )}
+                </>
               )}
             </div>
           </div>
         )}
       </aside>
 
-      {/* Main Video + EPG / VOD / Series Details Strip */}
-      <section className="flex-1 min-w-0 w-full space-y-5">
-        <VideoPlayer
-          channel={activeChannel}
-          currentProgram={currentProgram}
-          nextProgram={nextProgram}
-          preferredFormat={preferredFormat}
-          playerEngine={playerEngine}
-          useStreamProxy={useStreamProxy}
-          onToggleProxy={onToggleProxy}
-          onToggleEngine={onToggleEngine}
-          onLoadTestStreams={onLoadTestStreams}
-          onOpenSourcesTab={onOpenSourcesTab}
-          onOpenFlutterTab={onOpenFlutterTab}
-          onSeriesInfoLoaded={handleSeriesInfoLoaded}
-        />
-
-        {mode === 'live' ? (
-          <div className="bg-[#121824] border border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="space-y-0.5">
-                <h3 className="text-sm font-semibold text-slate-100">
-                  EPG program uživo za odabrani kanal
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Podrška za XMLTV i M3U tvg-id raspored emisija · FFmpeg transkodiranje za HEVC, AC-3, MP2 i .mkv/.ts
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenEpgTab}
-                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                Otvori cijeli EPG vodič
-              </button>
+      {/* Main Video + EPG / VOD / Series Details Strip (order-1 on mobile/tablet, order-2 on desktop) */}
+      <section className="order-1 lg:order-2 flex-1 min-w-0 w-full space-y-4 sm:space-y-5">
+        {isSelectedSourceLocked && activeSourceObj ? (
+          <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-8 sm:p-12 flex flex-col items-center justify-center text-center min-h-[380px]">
+            <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center mb-4">
+              <Lock className="w-6 h-6 text-amber-500 dark:text-amber-400" />
             </div>
+            <h2 className="text-lg font-semibold sv-text">
+              Lista "{activeSourceObj.name}" je zaključana PIN-om
+            </h2>
+            <p className="text-xs sv-text-muted mt-1.5 max-w-md leading-relaxed">
+              Unesite PIN kako biste otključali kanale, VOD i serije za ovaj izvor tijekom ove sesije.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setPinError(null);
+                const val = pinInput.trim();
+                if (!val) {
+                  setPinError('Unesite PIN.');
+                  return;
+                }
+                setPinSubmitting(true);
+                try {
+                  const ok = await onUnlockSource(activeSourceObj.id, val);
+                  if (!ok) {
+                    setPinError('Neispravan PIN. Pokušajte ponovno.');
+                  } else {
+                    setPinInput('');
+                  }
+                } finally {
+                  setPinSubmitting(false);
+                }
+              }}
+              className="mt-5 w-full max-w-xs space-y-3"
+            >
+              <input
+                type="password"
+                autoComplete="off"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder="Unesite PIN..."
+                className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg px-3.5 py-2.5 text-sm text-center tracking-widest sv-text outline-none"
+              />
+              {pinError && (
+                <div className="text-xs text-red-500 dark:text-red-400">{pinError}</div>
+              )}
+              <button
+                type="submit"
+                disabled={pinSubmitting}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors"
+              >
+                <Unlock className="w-4 h-4" />
+                {pinSubmitting ? 'Otključavanje...' : 'Otključaj listu'}
+              </button>
+            </form>
+          </div>
+        ) : (
+          <>
+            <VideoPlayer
+              channel={activeChannel}
+              channelPicon={activeChannelPiconRaw}
+              fallbackPicon={activeChannelFallbackPiconRaw}
+              currentProgram={currentProgram}
+              epgTimeline={epgOverlayPrograms}
+              epgSourceName={activeEpgSourceName}
+              epgDetailsOpen={mode === 'live' && epgOverlayOpen}
+              onCloseEpgDetails={() => {
+                setEpgOverlayOpen(false);
+                window.requestAnimationFrame(() => {
+                  leftEpgCardRef.current?.focus();
+                });
+              }}
+              onFocusDownFromPlayer={() => {
+                if (mode === 'live') {
+                  leftEpgCardRef.current?.focus();
+                }
+              }}
+              onFocusLeftFromPlayer={() => {
+                const targetRow =
+                  (document.querySelector(
+                    '[data-channel-row="true"][data-selected="true"]',
+                  ) as HTMLElement | null) ||
+                  (document.querySelector('[data-channel-row="true"]') as HTMLElement | null);
+                targetRow?.focus();
+              }}
+              preferredFormat={preferredFormat}
+              decoderMode={decoderMode}
+              prefer4k={prefer4k}
+              useStreamProxy={useStreamProxy}
+              onToggleProxy={onToggleProxy}
+              onPreviousChannel={() => handleStepChannel(-1)}
+              onNextChannel={() => handleStepChannel(1)}
+              onLoadTestStreams={onLoadTestStreams}
+              onOpenSourcesTab={onOpenSourcesTab}
+              onSeriesInfoLoaded={handleSeriesInfoLoaded}
+            />
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
-              <div className="space-y-1">
-                <div className="text-xs text-slate-400 tabular-nums">
+            {mode === 'live' ? (
+          <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-4 sm:p-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div
+                id="wizard-left-epg-card"
+                ref={leftEpgCardRef}
+                role="button"
+                tabIndex={0}
+                aria-label="Otvori cijeli opis trenutne i sljedećih EPG emisija"
+                onClick={() => {
+                  if (activeChannel) setEpgOverlayOpen(true);
+                }}
+                onKeyDown={(e) => {
+                  const nativeKeyCode = (e.nativeEvent as KeyboardEvent).keyCode;
+                  const isOkKey =
+                    e.key === 'Enter' ||
+                    e.key === 'Select' ||
+                    e.key === 'NumpadEnter' ||
+                    e.key === ' ' ||
+                    nativeKeyCode === 23 ||
+                    nativeKeyCode === 13;
+                  if (isOkKey) {
+                    e.preventDefault();
+                    if (activeChannel) setEpgOverlayOpen(true);
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    document.getElementById('wizard-video-player')?.focus();
+                  } else if (e.key === 'ArrowLeft') {
+                    const targetRow =
+                      (document.querySelector(
+                        '[data-channel-row="true"][data-selected="true"]',
+                      ) as HTMLElement | null) ||
+                      (document.querySelector('[data-channel-row="true"]') as HTMLElement | null);
+                    if (targetRow) {
+                      e.preventDefault();
+                      targetRow.focus();
+                    }
+                  }
+                }}
+                className="space-y-2 rounded-lg p-2.5 -m-2.5 transition-all cursor-pointer sv-hover focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)] focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] focus:bg-white/[0.04]"
+              >
+                <div className="flex items-center justify-between gap-2 pb-1">
+                  {activeChannel ? (
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg sv-surface-alt border sv-border p-0.5 flex items-center justify-center shrink-0 overflow-hidden bg-black/35">
+                        {activeChannelCardThumb?.src ? (
+                          <img
+                            src={activeChannelCardThumb.src}
+                            alt={activeChannel.name}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              handleListPiconError(
+                                activeChannel.id,
+                                activeChannelCardThumb.primaryRaw,
+                                activeChannelCardThumb.epgRaw,
+                                activeChannelCardThumb.stage,
+                              )
+                            }
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <Tv className="w-4 h-4 sv-text-muted" />
+                        )}
+                      </div>
+                      <span className="text-sm font-semibold sv-text truncate">
+                        {activeChannel.name}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-xs font-medium sv-text-muted">EPG detalji</span>
+                  )}
+                  {activeChannel && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium sv-accent-text shrink-0 whitespace-nowrap">
+                      <span>OK · Cijeli opis</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs sv-text-muted tabular-nums">
                   Trenutno na programu
                   {currentProgram
                     ? ` · ${new Date(currentProgram.startMs).toLocaleTimeString('hr-HR', {
@@ -494,36 +1393,49 @@ export function LiveTvView({
                         minute: '2-digit',
                       })}`
                     : ''}
+                  {activeEpgSourceName ? ` · ${activeEpgSourceName}` : ''}
                 </div>
-                <div className="text-sm font-semibold text-slate-100">
+                <div className="text-sm font-semibold sv-text">
                   {currentProgram ? currentProgram.title : 'Nema aktivnog EPG zapisa'}
                 </div>
-                <p className="text-xs text-slate-400 leading-relaxed">
+                <p className="text-xs sv-text-muted leading-relaxed">
                   {currentProgram?.description ||
                     'Učitajte XMLTV izvor ili M3U listu s url-tvg oznakom za prikaz detalja emisije.'}
                 </p>
               </div>
 
-              <div className="space-y-1 md:border-l md:border-slate-800 md:pl-4">
-                <div className="text-xs text-slate-400 tabular-nums">
-                  Sljedeća emisija
-                  {nextProgram
-                    ? ` · ${new Date(nextProgram.startMs).toLocaleTimeString('hr-HR', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })} – ${new Date(nextProgram.stopMs).toLocaleTimeString('hr-HR', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}`
-                    : ''}
+              <div className="space-y-2 md:border-l sv-border md:pl-4">
+                <div className="text-xs font-medium sv-text-muted">
+                  Sljedeće 4 emisije
                 </div>
-                <div className="text-sm font-semibold text-slate-100">
-                  {nextProgram ? nextProgram.title : 'Nema najavljene emisije'}
-                </div>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  {nextProgram?.description ||
-                    'Raspored se automatski sinkronizira prema lokalnoj vremenskoj zoni.'}
-                </p>
+                {nextFourPrograms.length === 0 ? (
+                  <div className="text-sm font-semibold sv-text">
+                    Nema najavljenih emisija
+                  </div>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {nextFourPrograms.map((prog, index) => (
+                      <li
+                        key={prog.id}
+                        className="flex items-baseline gap-2.5 text-xs leading-snug"
+                      >
+                        <span className="font-mono font-medium sv-accent-text tabular-nums shrink-0">
+                          {new Date(prog.startMs).toLocaleTimeString('hr-HR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        <span
+                          className={`truncate ${
+                            index === 0 ? 'font-semibold sv-text' : 'sv-text-secondary'
+                          }`}
+                        >
+                          {prog.title}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           </div>
@@ -550,8 +1462,19 @@ export function LiveTvView({
               imdbMeta?.genres?.join(', ') ||
               seriesInfoFallback?.genre ||
               activeChannel?.genre;
-            const resolvedCast =
-              imdbMeta?.cast?.join(', ') || seriesInfoFallback?.cast || activeChannel?.cast;
+            const parseCastNames = (primary?: string[], fallbackStr?: string): string[] => {
+              if (primary && primary.length > 0) return primary;
+              if (!fallbackStr) return [];
+              return fallbackStr
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .slice(0, 8);
+            };
+            const castList = parseCastNames(
+              imdbMeta?.cast,
+              seriesInfoFallback?.cast || activeChannel?.cast,
+            );
             const resolvedDirector =
               imdbMeta?.director || seriesInfoFallback?.director || activeChannel?.director;
 
@@ -571,193 +1494,561 @@ export function LiveTvView({
               URL.revokeObjectURL(url);
             };
 
+            const hasRecommendations =
+              similarLocalChannels.length > 0 ||
+              (imdbMeta?.similarTitles && imdbMeta.similarTitles.length > 0);
+
             return (
-              <div className="bg-[#121824] border border-slate-800 rounded-xl p-5">
-                {!activeChannel ? (
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-5">
+                <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-5">
+                  {!activeChannel ? (
                     <div className="space-y-1 min-w-0">
-                      <h3 className="text-sm font-semibold text-slate-100">
+                      <h3 className="text-sm font-semibold sv-text">
                         {mode === 'vod'
-                          ? 'VOD Videoteka — Odaberite film iz grupe s lijeve strane'
-                          : 'Serije — Odaberite seriju s lijeve strane'}
+                          ? 'VOD Videoteka — Odaberite film iz grupe'
+                          : 'Serije — Odaberite seriju'}
                       </h3>
-                      <p className="text-xs text-slate-400 leading-relaxed">
-                        Prilikom odabira naslova automatski se dohvaća IMDb poster, ocjena, opis i kratak sadržaj filma ili serije, uz podršku za VLC Player, FFmpeg sve kodeke i Flutter izvoz.
+                      <p className="text-xs sv-text-muted leading-relaxed">
+                        Prilikom odabira naslova automatski se dohvaća IMDb poster, ocjena, opis, kratak sadržaj, glavni glumci s biografijom i slične preporuke za VOD.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onOpenFlutterTab}
-                      className="px-3.5 py-2 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Flutter TV Box izvoz
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex flex-col sm:flex-row gap-5 items-start">
-                    {/* IMDb / VOD Poster */}
-                    <div className="w-28 sm:w-36 aspect-[2/3] rounded-lg bg-[#0B0F17] border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center">
-                      {posterUrl && !posterError ? (
-                        <img
-                          src={posterUrl}
-                          alt={`Poster: ${imdbMeta?.title || activeChannel.name}`}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                          onError={() => setPosterError(true)}
-                        />
-                      ) : (
-                        <div className="p-3 text-center flex flex-col items-center justify-center gap-2 text-slate-500">
-                          {mode === 'series' ? (
-                            <Clapperboard className="w-7 h-7 text-amber-400/80" />
-                          ) : (
-                            <Film className="w-7 h-7 text-sky-400/80" />
-                          )}
-                          <span className="text-[11px] leading-tight text-slate-400 line-clamp-3">
-                            {imdbMeta?.title || activeChannel.name}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* IMDb Metadata, Description & Short Plot Summary */}
-                    <div className="flex-1 min-w-0 space-y-3">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <h3 className="text-base font-semibold text-white">
+                  ) : (
+                    <div className="flex flex-col sm:flex-row gap-5 items-start">
+                      {/* IMDb / VOD Poster */}
+                      <div className="w-28 sm:w-36 aspect-[2/3] rounded-lg sv-surface-alt border sv-border overflow-hidden shrink-0 flex items-center justify-center">
+                        {posterUrl && !posterError ? (
+                          <img
+                            src={posterUrl}
+                            alt={`Poster: ${imdbMeta?.title || activeChannel.name}`}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                            onError={() => setPosterError(true)}
+                          />
+                        ) : (
+                          <div className="p-3 text-center flex flex-col items-center justify-center gap-2 sv-text-muted">
+                            {mode === 'series' ? (
+                              <Clapperboard className="w-7 h-7 text-amber-500 dark:text-amber-400/80" />
+                            ) : (
+                              <Film className="w-7 h-7 text-sky-500 dark:text-sky-400/80" />
+                            )}
+                            <span className="text-[11px] leading-tight sv-text-muted line-clamp-3">
                               {imdbMeta?.title || activeChannel.name}
-                            </h3>
-                            {imdbMeta?.imdbUrl && (
-                              <a
-                                href={imdbMeta.imdbUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-xs font-medium text-amber-400 hover:text-amber-300 whitespace-nowrap"
-                              >
-                                IMDb
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400 tabular-nums">
-                            {resolvedRating && (
-                              <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
-                                <Star className="w-3 h-3 fill-current" />
-                                {resolvedRating}/10
-                              </span>
-                            )}
-                            {resolvedYear && (
-                              <>
-                                {resolvedRating && <span aria-hidden="true">·</span>}
-                                <span>{resolvedYear}</span>
-                              </>
-                            )}
-                            {resolvedGenres && (
-                              <>
-                                {(resolvedRating || resolvedYear) && (
-                                  <span aria-hidden="true">·</span>
-                                )}
-                                <span>{resolvedGenres}</span>
-                              </>
-                            )}
-                            {imdbMeta?.runtime && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{imdbMeta.runtime}</span>
-                              </>
-                            )}
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {imdbMeta?.sourceLabel || activeChannel.group}
                             </span>
                           </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {activeChannel.url && (
-                            <>
-                              <a
-                                href={`vlc://${activeChannel.url}`}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-orange-600/20 hover:bg-orange-600/30 border border-orange-500/50 text-orange-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                                Otvori u VLC
-                              </a>
-                              <button
-                                type="button"
-                                onClick={downloadSingleVlc}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                              >
-                                <Download className="w-3.5 h-3.5 text-orange-400" />
-                                .m3u za VLC
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={onOpenFlutterTab}
-                            className="px-3 py-1.5 text-xs font-medium bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                          >
-                            Flutter TV Box izvoz
-                          </button>
-                        </div>
+                        )}
                       </div>
 
-                      {imdbLoading ? (
-                        <p className="text-xs text-slate-400">
-                          Dohvaćanje IMDb postera, opisa i kratkog sadržaja...
-                        </p>
-                      ) : resolvedPlot ? (
-                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
-                          <div className="space-y-1">
-                            <div className="text-xs font-medium text-slate-300">
-                              Kratak sadržaj
+                      {/* IMDb Metadata, Description, Clickable Actors & Short Plot Summary */}
+                      <div className="flex-1 min-w-0 space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <h3 className="text-base font-semibold sv-text">
+                                {imdbMeta?.title || activeChannel.name}
+                              </h3>
+                              {imdbMeta?.imdbUrl && (
+                                <a
+                                  href={imdbMeta.imdbUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:opacity-80 whitespace-nowrap"
+                                >
+                                  IMDb stranica
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
                             </div>
-                            <p className="text-xs text-slate-300 leading-relaxed">
-                              {resolvedShortPlot}
-                            </p>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="text-xs font-medium text-slate-300">
-                              Opis {mode === 'series' ? 'serije' : 'filma'}
-                            </div>
-                            <p className="text-xs text-slate-400 leading-relaxed line-clamp-5">
-                              {resolvedPlot}
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <p className="text-xs text-slate-400 leading-relaxed pt-2 border-t border-slate-800/80">
-                          IMDb opis nije pronađen za ovaj naziv ({activeChannel.name}). Provjerite točan naziv naslova u M3U ili Xtream izvoru.
-                        </p>
-                      )}
 
-                      {(resolvedCast || resolvedDirector) && (
-                        <div className="text-xs text-slate-400 leading-relaxed pt-1">
-                          {resolvedDirector && (
-                            <span>
-                              <span className="text-slate-300 font-medium">Redatelj:</span>{' '}
-                              {resolvedDirector}
-                              {resolvedCast ? ' · ' : ''}
-                            </span>
-                          )}
-                          {resolvedCast && (
-                            <span>
-                              <span className="text-slate-300 font-medium">Uloge:</span>{' '}
-                              {resolvedCast}
-                            </span>
-                          )}
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sv-text-muted tabular-nums">
+                              {resolvedRating && (
+                                <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-300 font-medium">
+                                  <Star className="w-3 h-3 fill-current" />
+                                  IMDb ocjena: {resolvedRating}/10
+                                </span>
+                              )}
+                              {resolvedYear && (
+                                <>
+                                  {resolvedRating && <span aria-hidden="true">·</span>}
+                                  <span>
+                                    Godina:{' '}
+                                    <span className="sv-text-secondary">{resolvedYear}</span>
+                                  </span>
+                                </>
+                              )}
+                              {resolvedGenres && (
+                                <>
+                                  {(resolvedRating || resolvedYear) && (
+                                    <span aria-hidden="true">·</span>
+                                  )}
+                                  <span>
+                                    Žanrovi:{' '}
+                                    <span className="sv-text-secondary">{resolvedGenres}</span>
+                                  </span>
+                                </>
+                              )}
+                              {imdbMeta?.runtime && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Trajanje:{' '}
+                                    <span className="sv-text-secondary">{imdbMeta.runtime}</span>
+                                  </span>
+                                </>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                Izvor podataka:{' '}
+                                <span className="sv-text-secondary">
+                                  {imdbMeta?.sourceLabel || activeChannel.group}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {activeChannel.url && (
+                              <>
+                                <a
+                                  href={`vlc://${activeChannel.url}`}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-orange-600/15 hover:bg-orange-600/25 border border-orange-500/50 text-orange-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  Otvori u VLC
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={downloadSingleVlc}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  <Download className="w-3.5 h-3.5 text-orange-400" />
+                                  .m3u za VLC
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      )}
+
+                        {imdbLoading ? (
+                          <p className="text-xs sv-text-muted">
+                            Dohvaćanje IMDb postera, opisa i kratkog sadržaja...
+                          </p>
+                        ) : resolvedPlot ? (
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t sv-border">
+                            <div className="space-y-1">
+                              <div className="text-xs font-medium sv-text-secondary">
+                                Kratak sadržaj
+                              </div>
+                              <p className="text-xs sv-text-secondary leading-relaxed">
+                                {resolvedShortPlot}
+                              </p>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="text-xs font-medium sv-text-secondary">
+                                Opis {mode === 'series' ? 'serije' : 'filma'}
+                              </div>
+                              <p className="text-xs sv-text-muted leading-relaxed line-clamp-5">
+                                {resolvedPlot}
+                              </p>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-xs sv-text-muted leading-relaxed pt-2 border-t sv-border">
+                            IMDb opis nije pronađen za ovaj naziv ({activeChannel.name}). Provjerite točan naziv naslova u M3U ili Xtream izvoru.
+                          </p>
+                        )}
+
+                        {resolvedDirector && (
+                          <div className="text-xs sv-text-muted pt-1">
+                            <span className="sv-text-secondary font-medium">Redatelj:</span>{' '}
+                            {resolvedDirector}
+                          </div>
+                        )}
+
+                        {castList.length > 0 && (
+                          <div className="pt-2 border-t sv-border space-y-2">
+                            <div className="text-xs font-medium sv-text-secondary">
+                              Glavni glumci (kliknite na ime za biografiju i ostale filmove)
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {castList.map((actorName) => (
+                                <button
+                                  key={actorName}
+                                  type="button"
+                                  onClick={() => setSelectedActorName(actorName)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border hover:border-blue-500/60 sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  <User className="w-3.5 h-3.5 sv-accent-text" />
+                                  {actorName}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </div>
+                  )}
+                </div>
+
+                {/* Similar Recommended Movies & Series in VOD / Catalog */}
+                {activeChannel && hasRecommendations && (
+                  <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <h3 className="text-sm font-semibold sv-text">
+                          {mode === 'series'
+                            ? 'Preporučene serije slične tematike'
+                            : 'Preporučeni filmovi slične tematike u VOD-u'}
+                        </h3>
+                        <p className="text-xs sv-text-muted">
+                          {similarLocalChannels.length > 0
+                            ? 'Kliknite na naslov iz vašeg VOD kataloga za izravnu reprodukciju ili pregledajte slične IMDb preporuke.'
+                            : 'Slični naslovi odabrani prema temi, žanru i redatelju.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {similarLocalChannels.length > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="text-xs font-medium sv-text-secondary">
+                          {mode === 'series'
+                            ? 'Dostupno u vašim serijama'
+                            : 'Dostupno u vašem VOD katalogu'}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                          {similarLocalChannels.map((rec) => {
+                            const recThumb = rec.logo || posterCache[rec.id] || undefined;
+                            return (
+                              <button
+                                key={rec.id}
+                                type="button"
+                                onClick={() => onSelectChannel(rec)}
+                                className="flex items-center gap-3 p-2.5 rounded-lg sv-surface-alt sv-hover border sv-border hover:border-blue-500/60 text-left transition-colors group"
+                              >
+                                <div className="w-11 h-16 rounded-md sv-surface border sv-border overflow-hidden shrink-0 flex items-center justify-center">
+                                  {recThumb && !failedLogos[rec.id] ? (
+                                    <img
+                                      src={recThumb}
+                                      alt={rec.name}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                      onError={() =>
+                                        setFailedLogos((prev) => ({ ...prev, [rec.id]: true }))
+                                      }
+                                    />
+                                  ) : mode === 'series' ? (
+                                    <Clapperboard className="w-4 h-4 text-amber-500 dark:text-amber-400" />
+                                  ) : (
+                                    <Film className="w-4 h-4 text-sky-500 dark:text-sky-400" />
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="text-xs font-semibold sv-text group-hover:text-blue-500 truncate">
+                                    {rec.name}
+                                  </div>
+                                  <div className="text-[11px] sv-text-muted truncate tabular-nums">
+                                    {rec.group} · <span className="font-mono uppercase">{rec.format}</span>
+                                  </div>
+                                  <div className="inline-flex items-center gap-1 text-[11px] font-medium sv-accent-text">
+                                    <Play className="w-3 h-3 fill-current" />
+                                    Pokreni odmah
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {imdbMeta?.similarTitles && imdbMeta.similarTitles.length > 0 && (
+                      <div
+                        className={`space-y-2.5 ${
+                          similarLocalChannels.length > 0
+                            ? 'pt-3 border-t sv-border'
+                            : ''
+                        }`}
+                      >
+                        <div className="text-xs font-medium sv-text-secondary">
+                          Slični naslovi po tematici (IMDb)
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+                          {imdbMeta.similarTitles.map((sim) => {
+                            const matchedLocal = findMatchingLibraryChannel(sim.title);
+                            if (matchedLocal) {
+                              return (
+                                <button
+                                  key={`${sim.imdbId || sim.title}`}
+                                  type="button"
+                                  onClick={() => onSelectChannel(matchedLocal)}
+                                  className="flex flex-col text-left rounded-lg sv-surface-alt sv-hover border sv-border hover:border-blue-500/60 overflow-hidden transition-colors group"
+                                >
+                                  <div className="w-full aspect-[2/3] sv-surface overflow-hidden flex items-center justify-center">
+                                    {sim.posterUrl ? (
+                                      <img
+                                        src={sim.posterUrl}
+                                        alt={sim.title}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Film className="w-6 h-6 text-sky-500/70" />
+                                    )}
+                                  </div>
+                                  <div className="p-2.5 space-y-0.5 min-w-0">
+                                    <div className="text-xs font-medium sv-text truncate">
+                                      {sim.title}
+                                    </div>
+                                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400 tabular-nums truncate">
+                                      {sim.year ? `${sim.year} · ` : ''}U vašem VOD-u
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            }
+
+                            return (
+                              <a
+                                key={`${sim.imdbId || sim.title}`}
+                                href={
+                                  sim.imdbUrl ||
+                                  `https://www.imdb.com/find/?q=${encodeURIComponent(sim.title)}`
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex flex-col rounded-lg sv-surface-alt sv-hover border sv-border hover:border-amber-500/50 overflow-hidden transition-colors group"
+                              >
+                                <div className="w-full aspect-[2/3] sv-surface overflow-hidden flex items-center justify-center">
+                                  {sim.posterUrl ? (
+                                    <img
+                                      src={sim.posterUrl}
+                                      alt={sim.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : mode === 'series' ? (
+                                    <Clapperboard className="w-6 h-6 text-amber-500/70" />
+                                  ) : (
+                                    <Film className="w-6 h-6 text-sky-500/70" />
+                                  )}
+                                </div>
+                                <div className="p-2.5 space-y-0.5 min-w-0">
+                                  <div className="text-xs font-medium sv-text truncate">
+                                    {sim.title}
+                                  </div>
+                                  <div className="text-[11px] sv-text-muted tabular-nums truncate">
+                                    {sim.year || 'IMDb'}
+                                    {sim.genres && sim.genres.length > 0
+                                      ? ` · ${sim.genres[0]}`
+                                      : ''}
+                                  </div>
+                                </div>
+                              </a>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             );
           })()
         )}
+          </>
+        )}
       </section>
+
+      {/* Actor Biography & Filmography Modal */}
+      {selectedActorName && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Biografija glumca: ${selectedActorName}`}
+          onClick={() => setSelectedActorName(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] sv-surface border sv-border rounded-xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b sv-border flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold sv-text truncate">
+                  {actorProfile?.name || selectedActorName}
+                </h3>
+                <p className="text-xs sv-text-muted">
+                  Biografija glumca i ostali filmovi u kojima je glumio
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedActorName(null)}
+                aria-label="Zatvori biografiju glumca"
+                className="p-1.5 rounded-lg sv-text-muted sv-hover transition-colors shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto p-5 space-y-5">
+              {actorLoading ? (
+                <div className="py-10 flex items-center justify-center gap-2.5 text-sm sv-text-secondary">
+                  <RefreshCw className="w-4 h-4 animate-spin sv-accent-text" />
+                  Učitavanje biografije i filmografije...
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-col sm:flex-row gap-4 items-start">
+                    <div className="w-24 sm:w-28 aspect-[2/3] rounded-lg sv-surface-alt border sv-border overflow-hidden shrink-0 flex items-center justify-center">
+                      {actorProfile?.photoUrl && !actorPhotoError ? (
+                        <img
+                          src={actorProfile.photoUrl}
+                          alt={actorProfile.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                          onError={() => setActorPhotoError(true)}
+                        />
+                      ) : (
+                        <User className="w-8 h-8 sv-text-muted" />
+                      )}
+                    </div>
+
+                    <div className="flex-1 min-w-0 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sv-text-muted tabular-nums">
+                        {actorProfile?.birthDate && (
+                          <span>
+                            Rođenje:{' '}
+                            <span className="sv-text-secondary">{actorProfile.birthDate}</span>
+                          </span>
+                        )}
+                        {actorProfile?.birthPlace && (
+                          <>
+                            {actorProfile?.birthDate && <span aria-hidden="true">·</span>}
+                            <span>
+                              Mjesto:{' '}
+                              <span className="sv-text-secondary">{actorProfile.birthPlace}</span>
+                            </span>
+                          </>
+                        )}
+                        {actorProfile?.imdbUrl && (
+                          <>
+                            {(actorProfile.birthDate || actorProfile.birthPlace) && (
+                              <span aria-hidden="true">·</span>
+                            )}
+                            <a
+                              href={actorProfile.imdbUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 hover:opacity-80 font-medium"
+                            >
+                              IMDb profil
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-xs font-medium sv-text-secondary">Kratka biografija</div>
+                        <p className="text-xs sv-text-secondary leading-relaxed">
+                          {actorProfile?.bio ||
+                            'Kratka biografija za odabranog glumca trenutačno nije dostupna.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t sv-border space-y-3">
+                    <div className="text-xs font-semibold sv-text">
+                      Ostali filmovi i serije u kojima je glumio
+                    </div>
+                    {actorProfile?.filmography && actorProfile.filmography.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {actorProfile.filmography.map((film) => {
+                          const matchedInLibrary = findMatchingLibraryChannel(film.title);
+                          if (matchedInLibrary) {
+                            return (
+                              <button
+                                key={`${film.imdbId || film.title}`}
+                                type="button"
+                                onClick={() => {
+                                  onSelectChannel(matchedInLibrary);
+                                  setSelectedActorName(null);
+                                }}
+                                className="flex items-center gap-3 p-2 rounded-lg sv-surface-alt sv-hover border sv-border hover:border-blue-500/60 text-left transition-colors"
+                              >
+                                <div className="w-10 h-14 rounded sv-surface border sv-border overflow-hidden shrink-0 flex items-center justify-center">
+                                  {film.posterUrl ? (
+                                    <img
+                                      src={film.posterUrl}
+                                      alt={film.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <Film className="w-4 h-4 text-sky-500 dark:text-sky-400" />
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-medium sv-text truncate">
+                                    {film.title}
+                                  </div>
+                                  <div className="text-[11px] text-emerald-600 dark:text-emerald-400 tabular-nums">
+                                    {film.year ? `${film.year} · ` : ''}Dostupno u VOD-u · Pokreni
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <a
+                              key={`${film.imdbId || film.title}`}
+                              href={
+                                film.imdbUrl ||
+                                `https://www.imdb.com/find/?q=${encodeURIComponent(film.title)}`
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-3 p-2 rounded-lg sv-surface-alt sv-hover border sv-border hover:border-amber-500/50 transition-colors"
+                            >
+                              <div className="w-10 h-14 rounded sv-surface border sv-border overflow-hidden shrink-0 flex items-center justify-center">
+                                {film.posterUrl ? (
+                                  <img
+                                    src={film.posterUrl}
+                                    alt={film.title}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Film className="w-4 h-4 sv-text-muted" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-medium sv-text truncate">
+                                  {film.title}
+                                </div>
+                                <div className="text-[11px] sv-text-muted tabular-nums">
+                                  {film.year || 'IMDb'}
+                                </div>
+                              </div>
+                              <ExternalLink className="w-3.5 h-3.5 sv-text-muted shrink-0" />
+                            </a>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs sv-text-muted">
+                        Nema pronađenih dodatnih naslova za ovog glumca.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

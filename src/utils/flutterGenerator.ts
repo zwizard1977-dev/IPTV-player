@@ -1,6 +1,6 @@
 export interface FlutterFileSpec {
   path: string;
-  language: 'yaml' | 'dart';
+  language: 'yaml' | 'dart' | 'kotlin' | 'xml';
   summary: string;
   content: string;
 }
@@ -68,16 +68,19 @@ flutter:
   {
     path: 'lib/main.dart',
     language: 'dart',
-    summary: 'Pokretanje MediaKit enginea, automatsko ažuriranje lista pri svakom ulasku u aplikaciju (AppLifecycleListener) i glavna navigacija.',
+    summary: 'Pokretanje MediaKit enginea, podrška za 4 teme sučelja, 4K UHD, automatsko ažuriranje i D-Pad daljinske prečace za Android TV i Amazon Fire TV.',
     content: `import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'services/iptv_service.dart';
 import 'services/epg_service.dart';
 import 'screens/player_screen.dart';
 
+enum AppUiTheme { darkStudio, oledCinema, emeraldTv, lightDay }
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Obavezna inicijalizacija media_kit video enginea
+  // Obavezna inicijalizacija media_kit video enginea (podrška za .ts, 4K HEVC, HW/HW+)
   MediaKit.ensureInitialized();
   runApp(const StreamVaultApp());
 }
@@ -92,6 +95,8 @@ class StreamVaultApp extends StatefulWidget {
 class _StreamVaultAppState extends State<StreamVaultApp> with WidgetsBindingObserver {
   final IptvService _iptvService = IptvService();
   final EpgService _epgService = EpgService();
+  AppUiTheme _uiTheme = AppUiTheme.darkStudio;
+  bool _prefer4k = true;
 
   @override
   void initState() {
@@ -122,15 +127,70 @@ class _StreamVaultAppState extends State<StreamVaultApp> with WidgetsBindingObse
     }
   }
 
+  ThemeData _buildTheme(AppUiTheme theme) {
+    switch (theme) {
+      case AppUiTheme.oledCinema:
+        return ThemeData.dark(useMaterial3: true).copyWith(
+          scaffoldBackgroundColor: Colors.black,
+          colorScheme: const ColorScheme.dark(
+            primary: Color(0xFFD97706),
+            surface: Color(0xFF0A0D12),
+          ),
+        );
+      case AppUiTheme.emeraldTv:
+        return ThemeData.dark(useMaterial3: true).copyWith(
+          scaffoldBackgroundColor: const Color(0xFF050F0C),
+          colorScheme: const ColorScheme.dark(
+            primary: Color(0xFF059669),
+            surface: Color(0xFF0C1B17),
+          ),
+        );
+      case AppUiTheme.lightDay:
+        return ThemeData.light(useMaterial3: true).copyWith(
+          scaffoldBackgroundColor: const Color(0xFFF3F5F8),
+          colorScheme: const ColorScheme.light(
+            primary: Color(0xFF2563EB),
+            surface: Colors.white,
+          ),
+        );
+      case AppUiTheme.darkStudio:
+        return ThemeData.dark(useMaterial3: true).copyWith(
+          scaffoldBackgroundColor: const Color(0xFF0B0F17),
+          colorScheme: const ColorScheme.dark(
+            primary: Color(0xFF3B82F6),
+            surface: Color(0xFF121824),
+          ),
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'StreamVault IPTV',
-      theme: ThemeData.dark(useMaterial3: true).copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0B0F17),
-        colorScheme: const ColorScheme.dark(primary: Color(0xFF3B82F6)),
+    return Shortcuts(
+      shortcuts: <LogicalKeySet, Intent>{
+        LogicalKeySet(LogicalKeyboardKey.select): const ActivateIntent(),
+        LogicalKeySet(LogicalKeyboardKey.enter): const ActivateIntent(),
+      },
+      child: FocusTraversalGroup(
+        policy: ReadingOrderTraversalPolicy(),
+        child: MaterialApp(
+          title: 'StreamVault IPTV',
+          theme: _buildTheme(_uiTheme),
+          home: PlayerScreen(
+            iptvService: _iptvService,
+            epgService: _epgService,
+            uiTheme: _uiTheme,
+            prefer4k: _prefer4k,
+            onCycleTheme: () {
+              final all = AppUiTheme.values;
+              setState(() {
+                _uiTheme = all[(all.indexOf(_uiTheme) + 1) % all.length];
+              });
+            },
+            onToggle4k: () => setState(() => _prefer4k = !_prefer4k),
+          ),
+        ),
       ),
-      home: PlayerScreen(iptvService: _iptvService, epgService: _epgService),
     );
   }
 }
@@ -566,6 +626,15 @@ class EpgService {
     return null;
   }
 
+  List<EpgEntry> getNextPrograms(String tvgId, {int limit = 4}) {
+    final now = DateTime.now().toUtc();
+    final list = _cache[tvgId];
+    if (list == null) return [];
+    final upcoming = list.where((p) => p.start.isAfter(now)).toList()
+      ..sort((a, b) => a.start.compareTo(b.start));
+    return upcoming.take(limit).toList();
+  }
+
   DateTime _parseXmltvTimestamp(String raw) {
     final clean = raw.trim().split(' ').first;
     final y = int.parse(clean.substring(0, 4));
@@ -807,25 +876,48 @@ class CloudSyncService {
   {
     path: 'lib/screens/player_screen.dart',
     language: 'dart',
-    summary: 'Defaultni Media3 ExoPlayer (video_player) s prebacivanjem na MediaKit (libmpv) ili VLC Player (libVLC) za .mkv/.ts streamove i EPG prikaz uživo.',
+    summary: 'Media3 ExoPlayer (HLS, DASH, RTSP), MediaKit (libmpv MPEG-TS/4K) i libVLC s HW/HW+/SW dekodiranjem, 4 sljedeće EPG emisije i Fire TV D-Pad tipkama.',
     content: `import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_vlc_player/flutter_vlc_player.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
+import '../main.dart';
 import '../services/iptv_service.dart';
 import '../services/epg_service.dart';
 
 enum TvPlayerEngine { media3ExoPlayer, mediaKit, vlc }
+enum TvDecoderMode { auto, hw, hwPlus, sw }
+
+class _PrevChannelIntent extends Intent {
+  const _PrevChannelIntent();
+}
+
+class _NextChannelIntent extends Intent {
+  const _NextChannelIntent();
+}
+
+class _PlayPauseIntent extends Intent {
+  const _PlayPauseIntent();
+}
 
 class PlayerScreen extends StatefulWidget {
   final IptvService iptvService;
   final EpgService epgService;
+  final AppUiTheme uiTheme;
+  final bool prefer4k;
+  final VoidCallback onCycleTheme;
+  final VoidCallback onToggle4k;
 
   const PlayerScreen({
     super.key,
     required this.iptvService,
     required this.epgService,
+    required this.uiTheme,
+    required this.prefer4k,
+    required this.onCycleTheme,
+    required this.onToggle4k,
   });
 
   @override
@@ -833,12 +925,13 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
-  // Defaultni engine: AndroidX Media3 ExoPlayer (putem video_player)
+  // Defaultni engine: AndroidX Media3 ExoPlayer (HLS, DASH, RTSP)
   TvPlayerEngine _engine = TvPlayerEngine.media3ExoPlayer;
+  TvDecoderMode _decoderMode = TvDecoderMode.hwPlus;
   VideoPlayerController? _exoController;
   VlcPlayerController? _vlcController;
 
-  // Sekundarni engine za napredne kontejnere (.mkv, .ts)
+  // Sekundarni engine za MPEG-TS (.ts) i 4K HEVC streamove
   late final Player _mediaKitPlayer;
   late final VideoController _mediaKitController;
 
@@ -852,6 +945,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     super.initState();
     _mediaKitPlayer = Player();
     _mediaKitController = VideoController(_mediaKitPlayer);
+    _applyMediaKitDecoder();
   }
 
   @override
@@ -860,6 +954,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _vlcController?.dispose();
     _mediaKitPlayer.dispose();
     super.dispose();
+  }
+
+  Future<void> _applyMediaKitDecoder() async {
+    final platform = _mediaKitPlayer.platform;
+    if (platform is NativePlayer) {
+      final hwdec = switch (_decoderMode) {
+        TvDecoderMode.hw => 'mediacodec',
+        TvDecoderMode.hwPlus => 'mediacodec-copy',
+        TvDecoderMode.sw => 'no',
+        TvDecoderMode.auto => 'auto',
+      };
+      await platform.setProperty('hwdec', hwdec);
+      if (widget.prefer4k) {
+        await platform.setProperty('scale', 'ewa_lanczossharp');
+      }
+    }
+  }
+
+  HwAcc _vlcHwAcc() {
+    return switch (_decoderMode) {
+      TvDecoderMode.hw => HwAcc.decoding,
+      TvDecoderMode.hwPlus => HwAcc.full,
+      TvDecoderMode.sw => HwAcc.disabled,
+      TvDecoderMode.auto => HwAcc.auto,
+    };
   }
 
   Future<void> _tuneChannel(IptvChannel ch) async {
@@ -872,7 +991,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_engine == TvPlayerEngine.vlc) {
       final vlc = VlcPlayerController.network(
         ch.url,
-        hwAcc: HwAcc.full,
+        hwAcc: _vlcHwAcc(),
         autoPlay: true,
         options: VlcPlayerOptions(),
       );
@@ -890,11 +1009,24 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (mounted) setState(() {});
         return;
       } catch (_) {
-        // Automatski fallback na MediaKit ako Media3 ExoPlayer odbije stream
+        // Automatski fallback na MediaKit ako Media3 ExoPlayer odbije MPEG-TS / RTSP stream
       }
     }
 
+    await _applyMediaKitDecoder();
     await _mediaKitPlayer.open(Media(ch.url));
+  }
+
+  void _stepChannel(int delta) {
+    final scoped = _channels.where((c) => c.contentType == _contentTypeFilter).toList();
+    if (scoped.isEmpty) return;
+    final currentIndex = _activeChannel == null
+        ? -1
+        : scoped.indexWhere((c) => c.url == _activeChannel!.url);
+    final nextIndex = currentIndex < 0
+        ? 0
+        : (currentIndex + delta + scoped.length) % scoped.length;
+    _tuneChannel(scoped[nextIndex]);
   }
 
   Future<void> _togglePause() async {
@@ -961,11 +1093,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  String _formatTime(DateTime dt) {
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
   @override
   Widget build(BuildContext context) {
     final currentEpg = _activeChannel?.tvgId != null
         ? widget.epgService.getCurrentProgram(_activeChannel!.tvgId!)
         : null;
+    final nextFourEpg = _activeChannel?.tvgId != null
+        ? widget.epgService.getNextPrograms(_activeChannel!.tvgId!, limit: 4)
+        : <EpgEntry>[];
 
     final scopedChannels = _channels
         .where((c) => c.contentType == _contentTypeFilter)
@@ -977,226 +1119,325 @@ class _PlayerScreenState extends State<PlayerScreen> {
             .where((c) => _openedCategory == 'Sve' || c.group == _openedCategory)
             .toList();
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('StreamVault IPTV (Player Only)'),
-        actions: [
-          DropdownButton<TvPlayerEngine>(
-            value: _engine,
-            underline: const SizedBox.shrink(),
-            items: const [
-              DropdownMenuItem(
-                value: TvPlayerEngine.media3ExoPlayer,
-                child: Text('ExoPlayer (Media3) — Brzi Live TV'),
-              ),
-              DropdownMenuItem(
-                value: TvPlayerEngine.mediaKit,
-                child: Text('libmpv (FFmpeg) — Široka kompatibilnost'),
-              ),
-              DropdownMenuItem(
-                value: TvPlayerEngine.vlc,
-                child: Text('VLC Player (libVLC) — Univerzalni dekoder'),
-              ),
-            ],
-            onChanged: (val) {
-              if (val == null) return;
-              setState(() => _engine = val);
-              if (_activeChannel != null) _tuneChannel(_activeChannel!);
+    return Shortcuts(
+      shortcuts: <LogicalKeySet, Intent>{
+        LogicalKeySet(LogicalKeyboardKey.mediaPlayPause): const _PlayPauseIntent(),
+        LogicalKeySet(LogicalKeyboardKey.channelUp): const _PrevChannelIntent(),
+        LogicalKeySet(LogicalKeyboardKey.channelDown): const _NextChannelIntent(),
+      },
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          _PlayPauseIntent: CallbackAction<_PlayPauseIntent>(
+            onInvoke: (_) {
+              _togglePause();
+              return null;
             },
           ),
-          IconButton(
-            tooltip: 'Odaberi lokalnu .m3u datoteku',
-            icon: const Icon(Icons.folder_open),
-            onPressed: _pickLocalM3u,
+          _PrevChannelIntent: CallbackAction<_PrevChannelIntent>(
+            onInvoke: (_) {
+              _stepChannel(-1);
+              return null;
+            },
           ),
-          IconButton(
-            tooltip: 'Ručno osvježi liste',
-            icon: const Icon(Icons.refresh),
-            onPressed: () => widget.iptvService.refreshAllSavedPlaylists(),
+          _NextChannelIntent: CallbackAction<_NextChannelIntent>(
+            onInvoke: (_) {
+              _stepChannel(1);
+              return null;
+            },
           ),
-        ],
-      ),
-      body: Row(
-        children: [
-          // 1. Lijevi stupac: Kategorije i grupe (TV Uživo, VOD, Serije)
-          Container(
-            width: 225,
-            decoration: const BoxDecoration(
-              color: Color(0xFF121824),
-              border: Border(right: BorderSide(color: Color(0xFF1E293B))),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
-                  child: Text(
-                    'Kategorije i grupe',
-                    style: TextStyle(fontWeight: FontWeight.w600),
+        },
+        child: Scaffold(
+          appBar: AppBar(
+            title: const Text('StreamVault IPTV'),
+            actions: [
+              DropdownButton<TvPlayerEngine>(
+                value: _engine,
+                underline: const SizedBox.shrink(),
+                items: const [
+                  DropdownMenuItem(
+                    value: TvPlayerEngine.media3ExoPlayer,
+                    child: Text('Media3 (HLS/DASH/RTSP)'),
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                  child: SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'live', label: Text('TV')),
-                      ButtonSegment(value: 'vod', label: Text('VOD')),
-                      ButtonSegment(value: 'series', label: Text('Serije')),
-                    ],
-                    selected: {_contentTypeFilter == 'all' ? 'live' : _contentTypeFilter},
-                    onSelectionChanged: (val) => setState(() {
-                      _contentTypeFilter = val.first;
-                      _openedCategory = 'Sve';
-                    }),
+                  DropdownMenuItem(
+                    value: TvPlayerEngine.mediaKit,
+                    child: Text('libmpv (MPEG-TS/4K)'),
                   ),
-                ),
-                const Divider(height: 1, color: Color(0xFF1E293B)),
-                Expanded(
-                  child: ListView(
-                    children: categories.map((cat) {
-                      final count = cat == 'Sve'
-                          ? scopedChannels.length
-                          : scopedChannels.where((c) => c.group == cat).length;
-                      final isOpen = _openedCategory == cat;
-                      return ListTile(
-                        selected: isOpen,
-                        selectedTileColor: const Color(0xFF2563EB),
-                        selectedColor: Colors.white,
-                        title: Text(cat, overflow: TextOverflow.ellipsis),
-                        trailing: Text('\$count'),
-                        onTap: () => setState(() => _openedCategory = cat),
-                      );
-                    }).toList(),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // 2. Bočni stupac: Kanali za otvorenu kategoriju
-          if (_openedCategory != null)
-            Container(
-              width: 265,
-              decoration: const BoxDecoration(
-                color: Color(0xFF101622),
-                border: Border(right: BorderSide(color: Color(0xFF1E293B))),
-              ),
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '\${_openedCategory!} (\${visibleChannels.length})',
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Zatvori popis kanala',
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () => setState(() => _openedCategory = null),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1, color: Color(0xFF1E293B)),
-                  Expanded(
-                    child: _channels.isEmpty
-                        ? const Center(
-                            child: Padding(
-                              padding: EdgeInsets.all(20),
-                              child: Text(
-                                'Samo player: povežite vlastiti Xtream login, M3U listu (URL ili lokalnu datoteku) ili Stalker/Ministra portal.',
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                          )
-                        : ListView(
-                            children: visibleChannels
-                                .map((ch) => ListTile(
-                                      selected: _activeChannel?.url == ch.url,
-                                      title: Text(ch.name),
-                                      subtitle: Text(ch.group),
-                                      onTap: () => _tuneChannel(ch),
-                                    ))
-                                .toList(),
-                          ),
+                  DropdownMenuItem(
+                    value: TvPlayerEngine.vlc,
+                    child: Text('VLC (libVLC)'),
                   ),
                 ],
+                onChanged: (val) {
+                  if (val == null) return;
+                  setState(() => _engine = val);
+                  if (_activeChannel != null) _tuneChannel(_activeChannel!);
+                },
               ),
-            ),
+              const SizedBox(width: 8),
+              DropdownButton<TvDecoderMode>(
+                value: _decoderMode,
+                underline: const SizedBox.shrink(),
+                items: const [
+                  DropdownMenuItem(value: TvDecoderMode.auto, child: Text('Dekoder: Auto')),
+                  DropdownMenuItem(value: TvDecoderMode.hw, child: Text('HW (Hardverski)')),
+                  DropdownMenuItem(value: TvDecoderMode.hwPlus, child: Text('HW+ (Napredni)')),
+                  DropdownMenuItem(value: TvDecoderMode.sw, child: Text('SW (Softverski)')),
+                ],
+                onChanged: (val) {
+                  if (val == null) return;
+                  setState(() => _decoderMode = val);
+                  _applyMediaKitDecoder();
+                  if (_activeChannel != null) _tuneChannel(_activeChannel!);
+                },
+              ),
+              IconButton(
+                tooltip: widget.prefer4k ? '4K UHD aktivan' : 'Uključi 4K UHD',
+                icon: Icon(widget.prefer4k ? Icons.four_k : Icons.hd_outlined),
+                onPressed: widget.onToggle4k,
+              ),
+              IconButton(
+                tooltip: 'Promijeni temu sučelja',
+                icon: const Icon(Icons.palette_outlined),
+                onPressed: widget.onCycleTheme,
+              ),
+              IconButton(
+                tooltip: 'Odaberi lokalnu .m3u datoteku',
+                icon: const Icon(Icons.folder_open),
+                onPressed: _pickLocalM3u,
+              ),
+              IconButton(
+                tooltip: 'Ručno osvježi liste',
+                icon: const Icon(Icons.refresh),
+                onPressed: () => widget.iptvService.refreshAllSavedPlaylists(),
+              ),
+            ],
+          ),
+          body: Row(
+            children: [
+              // 1. Lijevi stupac: Kategorije i grupe (TV Uživo, VOD, Serije)
+              Container(
+                width: 225,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surface,
+                  border: const Border(right: BorderSide(color: Color(0xFF1E293B))),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
+                      child: Text(
+                        'Kategorije i grupe',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                      child: SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(value: 'live', label: Text('TV')),
+                          ButtonSegment(value: 'vod', label: Text('VOD')),
+                          ButtonSegment(value: 'series', label: Text('Serije')),
+                        ],
+                        selected: {_contentTypeFilter == 'all' ? 'live' : _contentTypeFilter},
+                        onSelectionChanged: (val) => setState(() {
+                          _contentTypeFilter = val.first;
+                          _openedCategory = 'Sve';
+                        }),
+                      ),
+                    ),
+                    const Divider(height: 1, color: Color(0xFF1E293B)),
+                    Expanded(
+                      child: ListView(
+                        children: categories.map((cat) {
+                          final count = cat == 'Sve'
+                              ? scopedChannels.length
+                              : scopedChannels.where((c) => c.group == cat).length;
+                          final isOpen = _openedCategory == cat;
+                          return ListTile(
+                            selected: isOpen,
+                            selectedTileColor: Theme.of(context).colorScheme.primary,
+                            selectedColor: Colors.white,
+                            title: Text(cat, overflow: TextOverflow.ellipsis),
+                            trailing: Text('\$count'),
+                            onTap: () => setState(() => _openedCategory = cat),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
-          // 3. Video player + EPG
-          Expanded(
-            child: Column(
-              children: [
-                Expanded(
-                  child: _engine == TvPlayerEngine.vlc && _vlcController != null
-                      ? Center(
-                          child: VlcPlayer(
-                            controller: _vlcController!,
-                            aspectRatio: 16 / 9,
-                            placeholder: const Center(child: CircularProgressIndicator()),
-                          ),
-                        )
-                      : _engine == TvPlayerEngine.media3ExoPlayer &&
-                              _exoController != null &&
-                              _exoController!.value.isInitialized
+              // 2. Bočni stupac: Kanali za otvorenu kategoriju
+              if (_openedCategory != null)
+                Container(
+                  width: 265,
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surface,
+                    border: const Border(right: BorderSide(color: Color(0xFF1E293B))),
+                  ),
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '\${_openedCategory!} (\${visibleChannels.length})',
+                                style: const TextStyle(fontWeight: FontWeight.w600),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Zatvori popis kanala',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () => setState(() => _openedCategory = null),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(height: 1, color: Color(0xFF1E293B)),
+                      Expanded(
+                        child: _channels.isEmpty
+                            ? const Center(
+                                child: Padding(
+                                  padding: EdgeInsets.all(20),
+                                  child: Text(
+                                    'Samo player: povežite vlastiti Xtream login, M3U listu ili Stalker portal.',
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ),
+                              )
+                            : ListView(
+                                children: visibleChannels
+                                    .map((ch) => ListTile(
+                                          selected: _activeChannel?.url == ch.url,
+                                          title: Text(ch.name),
+                                          subtitle: Text(ch.group),
+                                          onTap: () => _tuneChannel(ch),
+                                        ))
+                                    .toList(),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+
+              // 3. Video player + EPG (Lijevo: Trenutno na programu, Desno: Sljedeće 4 emisije)
+              Expanded(
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: _engine == TvPlayerEngine.vlc && _vlcController != null
                           ? Center(
-                              child: AspectRatio(
-                                aspectRatio: _exoController!.value.aspectRatio,
-                                child: VideoPlayer(_exoController!),
+                              child: VlcPlayer(
+                                controller: _vlcController!,
+                                aspectRatio: 16 / 9,
+                                placeholder: const Center(child: CircularProgressIndicator()),
                               ),
                             )
-                          : Video(controller: _mediaKitController),
-                ),
-                if (_activeChannel != null)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    color: const Color(0xFF121824),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            currentEpg != null
-                                ? '\${_activeChannel!.name} · Sad na programu: \${currentEpg.title}'
-                                : _activeChannel!.name,
-                          ),
-                        ),
-                        if (_activeChannel!.contentType == 'vod' ||
-                            _activeChannel!.contentType == 'series') ...[
-                          IconButton(
-                            tooltip: 'Premotaj nazad 10s',
-                            icon: const Icon(Icons.replay_10),
-                            onPressed: () => _seekRelative(-10),
-                          ),
-                          IconButton(
-                            tooltip: 'Pauza / Reproduciraj',
-                            icon: const Icon(Icons.play_pause),
-                            onPressed: _togglePause,
-                          ),
-                          IconButton(
-                            tooltip: 'Stop',
-                            icon: const Icon(Icons.stop),
-                            onPressed: _stopPlayback,
-                          ),
-                          IconButton(
-                            tooltip: 'Premotaj naprijed 10s',
-                            icon: const Icon(Icons.forward_10),
-                            onPressed: () => _seekRelative(10),
-                          ),
-                        ],
-                      ],
+                          : _engine == TvPlayerEngine.media3ExoPlayer &&
+                                  _exoController != null &&
+                                  _exoController!.value.isInitialized
+                              ? Center(
+                                  child: AspectRatio(
+                                    aspectRatio: _exoController!.value.aspectRatio,
+                                    child: VideoPlayer(_exoController!),
+                                  ),
+                                )
+                              : Video(controller: _mediaKitController),
                     ),
-                  ),
-              ],
-            ),
+                    if (_activeChannel != null)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        color: Theme.of(context).colorScheme.surface,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'TRENUTNO NA PROGRAMU',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    currentEpg != null
+                                        ? '\${_formatTime(currentEpg.start)} – \${_formatTime(currentEpg.stop)} · \${currentEpg.title}'
+                                        : '\${_activeChannel!.name} · Nema EPG podataka',
+                                    style: const TextStyle(fontWeight: FontWeight.w600),
+                                  ),
+                                  if (currentEpg?.description != null)
+                                    Text(
+                                      currentEpg!.description!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 16),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'SLJEDEĆE 4 EMISIJE',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  if (nextFourEpg.isEmpty)
+                                    const Text('Nema nadolazećih emisija', style: TextStyle(fontSize: 12))
+                                  else
+                                    ...nextFourEpg.map(
+                                      (p) => Text(
+                                        '\${_formatTime(p.start)} · \${p.title}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (_activeChannel!.contentType == 'vod' ||
+                                _activeChannel!.contentType == 'series') ...[
+                              IconButton(
+                                tooltip: 'Premotaj nazad 10s',
+                                icon: const Icon(Icons.replay_10),
+                                onPressed: () => _seekRelative(-10),
+                              ),
+                              IconButton(
+                                tooltip: 'Pauza / Reproduciraj',
+                                icon: const Icon(Icons.play_pause),
+                                onPressed: _togglePause,
+                              ),
+                              IconButton(
+                                tooltip: 'Stop',
+                                icon: const Icon(Icons.stop),
+                                onPressed: _stopPlayback,
+                              ),
+                              IconButton(
+                                tooltip: 'Premotaj naprijed 10s',
+                                icon: const Icon(Icons.forward_10),
+                                onPressed: () => _seekRelative(10),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1205,17 +1446,58 @@ class _PlayerScreenState extends State<PlayerScreen> {
   },
   {
     path: 'android/app/build.gradle.kts',
-    language: 'dart',
-    summary: 'Android Gradle konfiguracija za defaultni AndroidX Media3 ExoPlayer (HLS, RTSP, SmoothStreaming i hardware dekodiranje na TV Boxu).',
-    content: `dependencies {
+    language: 'kotlin',
+    summary: 'Android Gradle konfiguracija za Media3 ExoPlayer (HLS, DASH, RTSP), 4K MediaCodec i HW/HW+ dekodiranje.',
+    content: `android {
+    defaultConfig {
+        minSdk = 21
+        targetSdk = 34
+    }
+}
+
+dependencies {
     val media3Version = "1.5.1"
 
-    // Defaultni AndroidX Media3 ExoPlayer za Android TV Box i mobitele
+    // Defaultni AndroidX Media3 ExoPlayer za sve Android uređaje, Android TV i Fire TV
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-rtsp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
 }
+`,
+  },
+  {
+    path: 'android/app/src/main/AndroidManifest.xml',
+    language: 'xml',
+    summary: 'AndroidManifest.xml s Leanback i D-Pad podrškom za sve Android mobitele, tablete, Android TV i Amazon Fire TV uređaje.',
+    content: `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Kompatibilnost za sve Android uređaje, Android TV Boxove i Amazon Fire TV -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:label="StreamVault IPTV"
+        android:usesCleartextTraffic="true"
+        android:banner="@mipmap/ic_launcher">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
 `,
   },
 ];
