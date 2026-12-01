@@ -695,11 +695,13 @@ function extractXtreamAccountInfo(userInfo?: Record<string, unknown>): PortalAcc
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
-
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
+ app.use((_req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, x-session-token');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (_req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
 
   // Fetch & parse remote M3U / M3U8 playlist
   app.post('/api/iptv/fetch-m3u', async (req, res) => {
