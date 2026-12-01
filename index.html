@@ -1,6 +1,28 @@
 <!doctype html>
 <html lang="hr" class="dark" data-theme="dark_studio">
   <head>
+    <script>
+  (function() {
+    var API_BASE = "https://wizardiptv-player.onrender.com";
+
+    var origFetch = window.fetch;
+    window.fetch = function(input, init) {
+      if (typeof input === 'string' && input.startsWith('/api/')) {
+        input = API_BASE + input;
+      }
+      return origFetch.call(this, input, init);
+    };
+
+    var origSetAttr = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function(name, value) {
+      if ((name === 'src' || name === 'href') && typeof value === 'string' && value.startsWith('/api/')) {
+        value = API_BASE + value;
+      }
+      return origSetAttr.call(this, name, value);
+    };
+  })();
+</script>
+
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#0B0F17" />
