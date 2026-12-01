@@ -1,6 +1,7 @@
 export type StreamFormat = 'auto' | 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'mkv';
 export type PlayerEngine = 'media3_exoplayer' | 'media_kit' | 'vlc';
 export type DecoderMode = 'auto' | 'hw' | 'hw_plus' | 'sw';
+export type VideoUpscaleMode = 'cas' | 'cinema' | 'sharp' | 'off';
 export type UiThemeId = 'dark_studio' | 'oled_cinema' | 'emerald_tv';
 export type PlaylistSourceType = 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
 export type AppTab = 'live' | 'vod' | 'series' | 'epg' | 'sources' | 'vault';
@@ -112,7 +113,7 @@ export interface EpgSource {
   id: string;
   name: string;
   url?: string;
-  kind: 'playlist_primary' | 'url' | 'file';
+  kind: 'playlist_primary' | 'url' | 'file' | 'smart_auto';
   isPrimary: boolean;
   enabled: boolean;
   programCount: number;
@@ -147,6 +148,7 @@ export interface UserSettings {
   playerEngine: PlayerEngine;
   decoderMode: DecoderMode;
   prefer4k: boolean;
+  videoUpscaleMode: VideoUpscaleMode;
   uiTheme: UiThemeId;
   tvRemoteMode: boolean;
   hideAdultContent: boolean;

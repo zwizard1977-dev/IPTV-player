@@ -12,7 +12,15 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import { RefreshCw } from 'lucide-react';
+import {
+  Calendar,
+  Clapperboard,
+  Film,
+  FolderCog,
+  RefreshCw,
+  ShieldCheck,
+  Tv,
+} from 'lucide-react';
 import { CloudVaultView } from './components/CloudVaultView';
 import { EpgGuideView } from './components/EpgGuideView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -41,6 +49,7 @@ import type {
   UiThemeId,
   UserSettings,
   VaultKeyEntry,
+  VideoUpscaleMode,
 } from './types/iptv';
 import {
   decryptTextAesGcm,
@@ -54,6 +63,7 @@ import {
   parseM3uClient,
   parseXmltvClient,
 } from './utils/m3uParser';
+import { buildEpgIndex, selectBestEpgForChannel } from './utils/epgMatcher';
 
 async function readJsonSafe<T>(res: Response, fallbackError: string): Promise<T> {
   const text = await res.text();
@@ -141,12 +151,20 @@ function sanitizeUiTheme(raw: unknown): UiThemeId {
   return 'dark_studio';
 }
 
+function sanitizeUpscaleMode(raw: unknown): VideoUpscaleMode {
+  if (raw === 'cas' || raw === 'cinema' || raw === 'sharp' || raw === 'off') {
+    return raw;
+  }
+  return 'cas';
+}
+
 const DEFAULT_SETTINGS: UserSettings = {
   autoRefreshOnStart: true,
   preferredFormat: 'auto',
   playerEngine: 'media3_exoplayer',
   decoderMode: 'auto',
   prefer4k: true,
+  videoUpscaleMode: 'cas',
   uiTheme: 'dark_studio',
   tvRemoteMode: true,
   hideAdultContent: false,
@@ -170,7 +188,7 @@ function randomBytes(length: number): Uint8Array {
 function generateDeviceMac(): string {
   const bytes = randomBytes(3);
   const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0').toUpperCase());
-  return `00:1A:79:${hex.join(':')}`;
+  return `ZW:IZ:A1:${hex.join(':')}`;
 }
 
 function generateDeviceKey(): string {
@@ -190,15 +208,27 @@ function loadOrCreateDeviceIdentity(): DeviceIdentity {
       const parsed = JSON.parse(raw) as Partial<DeviceIdentity>;
       if (
         parsed.macAddress &&
-        /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(parsed.macAddress) &&
+        /^([0-9A-Z]{2}:){5}[0-9A-Z]{2}$/i.test(parsed.macAddress) &&
         parsed.deviceKey &&
         /^[A-Z0-9]{6,16}$/i.test(parsed.deviceKey)
       ) {
-        return {
-          macAddress: parsed.macAddress.toUpperCase(),
+        const upperMac = parsed.macAddress.toUpperCase();
+        const normalizedMac = upperMac.startsWith('00:1A:79:')
+          ? `ZW:IZ:A1:${upperMac.slice(9)}`
+          : upperMac;
+        const identity: DeviceIdentity = {
+          macAddress: normalizedMac,
           deviceKey: parsed.deviceKey.toUpperCase(),
           createdIso: parsed.createdIso || new Date().toISOString(),
         };
+        if (normalizedMac !== upperMac) {
+          try {
+            localStorage.setItem(STORAGE_KEYS.deviceIdentity, JSON.stringify(identity));
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+        return identity;
       }
     }
   } catch {
@@ -239,7 +269,7 @@ function writeLocalJsonSafe(key: string, value: unknown, maxChars = 1_800_000): 
 }
 
 function compactChannelsForStorage(list: Channel[]): Channel[] {
-  const MAX_STORED_CHANNELS = 1200;
+  const MAX_STORED_CHANNELS = 3500;
   return list.slice(0, MAX_STORED_CHANNELS).map((ch) => ({
     id: ch.id,
     sourceId: ch.sourceId,
@@ -294,6 +324,7 @@ function buildInitialEpgSources(
 function WizardIptvApp() {
   const [deviceIdentity] = useState<DeviceIdentity>(() => loadOrCreateDeviceIdentity());
   const [activeTab, setActiveTab] = useState<AppTab>('live');
+  const [catalogResetSignal, setCatalogResetSignal] = useState(0);
   const [sources, setSources] = useState<PlaylistSource[]>(() =>
     readLocalJson(STORAGE_KEYS.sources, []),
   );
@@ -309,6 +340,7 @@ function WizardIptvApp() {
       ...DEFAULT_SETTINGS,
       ...stored,
       uiTheme: sanitizeUiTheme(stored.uiTheme),
+      videoUpscaleMode: sanitizeUpscaleMode(stored.videoUpscaleMode),
     };
   });
   const [epgSources, setEpgSources] = useState<EpgSource[]>(() =>
@@ -377,6 +409,8 @@ function WizardIptvApp() {
   settingsRef.current = settings;
   const epgSourcesRef = useRef(epgSources);
   epgSourcesRef.current = epgSources;
+  const epgProgramsRef = useRef(epgPrograms);
+  epgProgramsRef.current = epgPrograms;
   const selectedSourceIdRef = useRef(selectedSourceId);
   selectedSourceIdRef.current = selectedSourceId;
   const unlockedSourceIdsRef = useRef(unlockedSourceIds);
@@ -386,6 +420,8 @@ function WizardIptvApp() {
   const isRefreshingRef = useRef(false);
   const inFlightEpgIdsRef = useRef<Set<string>>(new Set());
   const lastEpgFetchBySourceRef = useRef<Map<string, number>>(new Map());
+  const smartEpgInFlightRef = useRef(false);
+  const lastAutoSmartEpgKeyRef = useRef('');
   const hasAutoRefreshedOnStartRef = useRef(false);
   const hasHydratedEpgOnStartRef = useRef(false);
   const loadedSourceIdsRef = useRef<Set<string>>(new Set());
@@ -431,7 +467,17 @@ function WizardIptvApp() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      writeLocalJsonSafe(STORAGE_KEYS.channels, compactChannelsForStorage(channels), 1_500_000);
+      const compacted = compactChannelsForStorage(channels);
+      try {
+        const serialized = JSON.stringify(compacted);
+        if (serialized.length <= 2_500_000) {
+          localStorage.setItem(STORAGE_KEYS.channels, serialized);
+        } else {
+          writeLocalJsonSafe(STORAGE_KEYS.channels, compacted.slice(0, 1500), 2_500_000);
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
     }, 450);
     return () => window.clearTimeout(timer);
   }, [channels]);
@@ -781,6 +827,109 @@ function WizardIptvApp() {
     });
     setEpgPrograms((prev) => prev.filter((p) => (p.epgSourceId || 'default') !== epgSourceId));
   }, []);
+
+  const handleRunSmartEpg = useCallback(
+    async (
+      overrideChannels?: Channel[],
+      forceRefresh = false,
+    ): Promise<{
+      matchedChannels: number;
+      totalChannels: number;
+      programCount: number;
+      sourcesSucceeded: number;
+    } | null> => {
+      const pool = (overrideChannels && overrideChannels.length > 0
+        ? overrideChannels
+        : channelsRef.current
+      ).filter((c) => c.contentType !== 'vod' && c.contentType !== 'series');
+
+      if (pool.length === 0) {
+        if (forceRefresh) {
+          throw new Error('Najprije učitajte barem jednu TV listu s kanalima uživo.');
+        }
+        return null;
+      }
+      if (smartEpgInFlightRef.current) return null;
+
+      smartEpgInFlightRef.current = true;
+      setIsLoadingEpg(true);
+      const smartId = 'epg_smart_auto';
+      const smartName = 'Pametni Auto-EPG (30+ izvora)';
+
+      try {
+        const res = await fetch('/api/iptv/smart-epg', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channels: pool.slice(0, 6000).map((c) => ({
+              id: c.id,
+              name: c.name,
+              tvgId: c.tvgId,
+              tvgName: c.tvgName,
+              group: c.group,
+            })),
+            forceRefresh,
+          }),
+        });
+        const data = await readJsonSafe<{
+          programs?: EpgProgram[];
+          matchedChannels?: number;
+          totalChannels?: number;
+          sourcesSucceeded?: number;
+          error?: string;
+        }>(res, 'Pametni Auto-EPG nije uspio.');
+        if (!res.ok) throw new Error(data.error || 'Pametni Auto-EPG nije uspio.');
+
+        const tagged: EpgProgram[] = (data.programs || []).map((p, idx) => ({
+          ...p,
+          id: `${smartId}_${idx}_${p.startMs}`,
+          epgSourceId: smartId,
+          epgSourceName: smartName,
+        }));
+
+        upsertProgramsForEpgSource(smartId, tagged);
+
+        setEpgSources((prev) => {
+          const existing = prev.find((s) => s.id === smartId);
+          const hasPrimary = prev.some((s) => s.isPrimary);
+          const nextEntry: EpgSource = {
+            id: smartId,
+            name: smartName,
+            kind: 'smart_auto',
+            isPrimary: existing ? existing.isPrimary : !hasPrimary,
+            enabled: true,
+            programCount: tagged.length,
+            lastFetchedIso: new Date().toISOString(),
+            errorMsg: undefined,
+          };
+          if (existing) {
+            return prev.map((s) => (s.id === smartId ? nextEntry : s));
+          }
+          return [...prev, nextEntry];
+        });
+
+        return {
+          matchedChannels: data.matchedChannels ?? 0,
+          totalChannels: data.totalChannels ?? pool.length,
+          programCount: tagged.length,
+          sourcesSucceeded: data.sourcesSucceeded ?? 0,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Pametni Auto-EPG nije uspio.';
+        setEpgSources((prev) =>
+          prev.map((s) => (s.id === smartId ? { ...s, errorMsg: msg } : s)),
+        );
+        if (forceRefresh) throw err;
+        return null;
+      } finally {
+        smartEpgInFlightRef.current = false;
+        if (inFlightEpgIdsRef.current.size === 0) {
+          setIsLoadingEpg(false);
+        }
+      }
+    },
+    [upsertProgramsForEpgSource],
+  );
 
   const refreshSingleSource = useCallback(
     async (source: PlaylistSource, skipEpg = false): Promise<RefreshSingleResult> => {
@@ -1246,6 +1395,40 @@ function WizardIptvApp() {
     }, 600);
     return () => window.clearTimeout(timer);
   }, [epgPrograms.length, fetchEpgForSource]);
+
+  // Automatically index Live TV channels & pull Smart Auto-EPG when EPG coverage is missing or low
+  useEffect(() => {
+    const liveChannels = channels.filter(
+      (c) => c.contentType !== 'vod' && c.contentType !== 'series',
+    );
+    if (liveChannels.length === 0) return;
+    // Skip auto-EPG on the built-in public demo playlist
+    if (liveChannels.every((c) => c.sourceId === 'public_test_hls')) return;
+
+    const sig = `${liveChannels.length}_${liveChannels[0]?.id || ''}_${liveChannels[liveChannels.length - 1]?.id || ''}`;
+    if (lastAutoSmartEpgKeyRef.current === sig) return;
+
+    const timer = window.setTimeout(() => {
+      if (smartEpgInFlightRef.current || inFlightEpgIdsRef.current.size > 0) return;
+
+      const sample = liveChannels.slice(0, 120);
+      const idx = buildEpgIndex(epgProgramsRef.current, epgSourcesRef.current);
+      const nowMs = Date.now();
+      let matchedSample = 0;
+      for (const ch of sample) {
+        const best = selectBestEpgForChannel(ch, idx, nowMs);
+        if (best.programs.length > 0) matchedSample += 1;
+      }
+      const coverage = sample.length > 0 ? matchedSample / sample.length : 0;
+
+      lastAutoSmartEpgKeyRef.current = sig;
+      if (coverage < 0.25) {
+        handleRunSmartEpg(liveChannels, false).catch(() => {});
+      }
+    }, 2400);
+
+    return () => window.clearTimeout(timer);
+  }, [channels, handleRunSmartEpg]);
 
   // Firebase initialization & connection validation
   useEffect(() => {
@@ -1944,13 +2127,13 @@ function WizardIptvApp() {
     }
   };
 
-  const navItems: Array<{ id: AppTab; label: string }> = [
-    { id: 'live', label: 'TV Uživo' },
-    { id: 'vod', label: 'VOD' },
-    { id: 'series', label: 'Serije' },
-    { id: 'epg', label: 'EPG Vodič' },
-    { id: 'sources', label: 'Izvori i Liste' },
-    { id: 'vault', label: 'Cloud i Ključevi' },
+  const navItems: Array<{ id: AppTab; label: string; icon: typeof Tv }> = [
+    { id: 'live', label: 'TV Uživo', icon: Tv },
+    { id: 'vod', label: 'VOD', icon: Film },
+    { id: 'series', label: 'Serije', icon: Clapperboard },
+    { id: 'epg', label: 'EPG Vodič', icon: Calendar },
+    { id: 'sources', label: 'Izvori i Liste', icon: FolderCog },
+    { id: 'vault', label: 'Cloud i Ključevi', icon: ShieldCheck },
   ];
 
   return (
@@ -1975,32 +2158,46 @@ function WizardIptvApp() {
         />
       </div>
 
-      {/* Strict 3-zone Top Bar Contract */}
+      {/* Strict 3-zone Top Bar Contract with Tactile Nav Buttons */}
       <header className="sticky top-0 z-30 sv-header backdrop-blur-md border-b sv-border">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 py-2.5 sm:py-3.5 flex items-center justify-between gap-3 sm:gap-6">
+        <div className="w-full max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-3 sm:gap-4">
           <button
             type="button"
             onClick={() => setActiveTab('live')}
-            className="text-base sm:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left"
+            className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left hover:opacity-90 transition-opacity"
           >
-            Wizard IPTV
+            <span className="w-7 h-7 rounded-lg sv-btn-tab-active flex items-center justify-center">
+              <Tv className="w-4 h-4 text-white" />
+            </span>
+            <span>Wizard IPTV</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-5">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 pb-0.5 border-b-2 ${
-                  activeTab === item.id
-                    ? 'sv-text border-[var(--sv-accent)]'
-                    : 'sv-text-muted border-transparent hover:opacity-90'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+          <nav
+            aria-label="Glavna navigacija"
+            className="hidden md:flex items-center gap-2 lg:gap-2.5 flex-wrap justify-center"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (item.id === 'vod' || item.id === 'series') {
+                      setCatalogResetSignal((n) => n + 1);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs lg:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
           </nav>
 
           <div className="flex items-center shrink-0">
@@ -2008,37 +2205,46 @@ function WizardIptvApp() {
               type="button"
               disabled={isRefreshing}
               onClick={handleRefreshAllSources}
-              className="inline-flex items-center gap-2 px-3 sm:px-4 py-2 min-h-[38px] text-xs font-medium sv-accent-bg disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 min-h-[38px] text-xs font-semibold sv-btn-tab-active disabled:opacity-50 rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-              Osvježi liste
+              <span>{isRefreshing ? 'Osvježavanje...' : 'Osvježi liste'}</span>
             </button>
           </div>
         </div>
 
         {/* Mobile & Tablet navigation row */}
-        <div className="md:hidden border-t sv-border px-3 py-1.5 flex items-center gap-2 overflow-x-auto scrollbar-none">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`text-xs font-medium px-3 py-1.5 min-h-[36px] rounded-md whitespace-nowrap shrink-0 ${
-                activeTab === item.id
-                  ? 'sv-accent-bg'
-                  : 'sv-text-muted sv-hover'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="md:hidden border-t sv-border px-3 py-2 flex items-center gap-2 overflow-x-auto scrollbar-none">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  if (item.id === 'vod' || item.id === 'series') {
+                    setCatalogResetSignal((n) => n + 1);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 min-h-[36px] rounded-xl whitespace-nowrap shrink-0 ${
+                  isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6">
+      <main className="relative z-10 flex-1 w-full max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-8 py-4 sm:py-6">
         {(activeTab === 'live' || activeTab === 'vod' || activeTab === 'series') && (
           <LiveTvView
             mode={activeTab}
+            catalogResetSignal={catalogResetSignal}
             sources={sources}
             selectedSourceId={selectedSourceId}
             unlockedSourceIds={unlockedSourceIds}
@@ -2051,6 +2257,7 @@ function WizardIptvApp() {
             preferredFormat={settings.preferredFormat}
             decoderMode={settings.decoderMode}
             prefer4k={settings.prefer4k}
+            videoUpscaleMode={settings.videoUpscaleMode}
             uiTheme={settings.uiTheme}
             useStreamProxy={settings.useStreamProxy}
             hideAdultContent={settings.hideAdultContent}
@@ -2072,6 +2279,9 @@ function WizardIptvApp() {
             }
             onToggleProxy={() =>
               handleUpdateSettings({ useStreamProxy: !settings.useStreamProxy })
+            }
+            onChangeUpscaleMode={(mode) =>
+              handleUpdateSettings({ videoUpscaleMode: mode })
             }
             onCycleTheme={() => {
               const idx = THEME_CYCLE_ORDER.indexOf(settings.uiTheme);
@@ -2100,6 +2310,7 @@ function WizardIptvApp() {
             defaultEpgUrl={settings.defaultEpgUrl}
             isLoadingEpg={isLoadingEpg}
             onAddEpgUrl={handleAddEpgUrl}
+            onRunSmartEpg={() => handleRunSmartEpg(undefined, true)}
             onRefreshEpgSource={handleRefreshEpgSource}
             onRefreshAllEpgSources={handleRefreshAllEpgSources}
             onToggleEpgSource={handleToggleEpgSource}
@@ -2242,6 +2453,7 @@ function WizardIptvApp() {
             onSetPrimaryEpgSource={handleSetPrimaryEpgSource}
             onRefreshEpgSource={handleRefreshEpgSource}
             onDeleteEpgSource={handleDeleteEpgSource}
+            onRunSmartEpg={() => handleRunSmartEpg(undefined, true)}
             onOpenEpgTab={() => setActiveTab('epg')}
             onUpdateSettings={handleUpdateSettings}
           />

@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import * as dashjs from 'dashjs';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
+import shaka from 'shaka-player';
 import {
   ChevronLeft,
   ChevronRight,
+  Cpu,
   Download,
   ExternalLink,
+  List,
   Maximize2,
   Minimize2,
   Pause,
@@ -15,7 +18,9 @@ import {
   RotateCcw,
   RotateCw,
   Shield,
+  Sparkles,
   Square,
+  Star,
   Tv,
   Volume2,
   VolumeX,
@@ -26,10 +31,51 @@ import type {
   DecoderMode,
   EpgProgram,
   StreamFormat,
+  VideoUpscaleMode,
 } from '../types/iptv';
 import { resolvePiconImageSrc } from '../utils/epgMatcher';
+import { createSafeMpegtsPlayer, destroySafeMpegtsPlayer } from '../utils/mpegtsSafe';
 import { detectContentType } from '../utils/m3uParser';
+import {
+  getCachedStreamFormat,
+  invalidateCachedStreamFormat,
+  setCachedStreamFormat,
+} from '../utils/streamFormatCache';
+import {
+  attachVideoUpscaler,
+  UPSCALE_MODE_META,
+  UPSCALE_MODE_ORDER,
+  type VideoUpscalerHandle,
+} from '../utils/videoUpscaler';
 import tvStandbyBackdrop from '../assets/images/tv_standby_backdrop_1795595635016.jpg';
+
+type PlayerEngineMode = 'auto' | 'ffmpeg' | 'shaka' | 'native';
+
+const PLAYER_ENGINE_STORAGE_KEY = 'wizard_player_engine_v2';
+const PLAYER_ENGINE_ORDER: PlayerEngineMode[] = ['auto', 'ffmpeg', 'shaka', 'native'];
+const PLAYER_ENGINE_META: Record<
+  PlayerEngineMode,
+  { shortLabel: string; label: string }
+> = {
+  auto: {
+    shortLabel: 'Auto',
+    label: 'Auto (hls.js / mpegts / FFmpeg)',
+  },
+  ffmpeg: {
+    shortLabel: 'FFmpeg',
+    label: 'FFmpeg Svi Kodeci (HEVC, AC-3, DTS, MKV, TS)',
+  },
+  shaka: {
+    shortLabel: 'Shaka',
+    label: 'Google Shaka Player (HLS / DASH)',
+  },
+  native: {
+    shortLabel: 'Izvorni',
+    label: 'Izvorni Browser (<video>)',
+  },
+};
+
+let shakaPolyfillsInstalled = false;
 
 mpegts.LoggingControl.applyConfig({
   enableAll: false,
@@ -59,20 +105,34 @@ interface SeriesInfoFallback {
   releaseDate?: string;
 }
 
+export interface QuickDrawerChannelItem {
+  channel: Channel;
+  channelNumber: number;
+  currentTitle?: string | null;
+  progressPct?: number;
+  isFavorite?: boolean;
+}
+
 interface VideoPlayerProps {
   channel: Channel | null;
+  channelNumber?: number;
   channelPicon?: string;
   fallbackPicon?: string;
   currentProgram: EpgProgram | null;
+  nextProgram?: EpgProgram | null;
   epgTimeline?: EpgProgram[];
   epgSourceName?: string | null;
   epgDetailsOpen?: boolean;
+  quickChannels?: QuickDrawerChannelItem[];
+  onSelectQuickChannel?: (channel: Channel) => void;
   onCloseEpgDetails?: () => void;
   onFocusDownFromPlayer?: () => void;
   onFocusLeftFromPlayer?: () => void;
   preferredFormat: StreamFormat;
   decoderMode: DecoderMode;
   prefer4k: boolean;
+  videoUpscaleMode?: VideoUpscaleMode;
+  onChangeUpscaleMode?: (mode: VideoUpscaleMode) => void;
   useStreamProxy: boolean;
   onToggleProxy: () => void;
   onPreviousChannel?: () => void;
@@ -101,20 +161,34 @@ function formatMediaClock(totalSeconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function formatResolutionBadge(width: number, height: number): string | null {
+  if (width <= 0 || height <= 0) return null;
+  if (width >= 3800 || height >= 2100) return '4K UHD';
+  if (width >= 1900 || height >= 1060) return 'FHD 1080p';
+  if (width >= 1260 || height >= 700) return 'HD 720p';
+  return 'SD';
+}
+
 export function VideoPlayer({
   channel,
+  channelNumber,
   channelPicon,
   fallbackPicon,
   currentProgram,
+  nextProgram = null,
   epgTimeline = [],
   epgSourceName = null,
   epgDetailsOpen = false,
+  quickChannels = [],
+  onSelectQuickChannel,
   onCloseEpgDetails,
   onFocusDownFromPlayer,
   onFocusLeftFromPlayer,
   preferredFormat,
   decoderMode,
   prefer4k,
+  videoUpscaleMode,
+  onChangeUpscaleMode,
   useStreamProxy,
   onToggleProxy,
   onPreviousChannel,
@@ -124,23 +198,47 @@ export function VideoPlayer({
   onSeriesInfoLoaded,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const upscalerRef = useRef<VideoUpscalerHandle | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const epgOverlayRef = useRef<HTMLDivElement | null>(null);
   const epgDescRef = useRef<HTMLDivElement | null>(null);
+  const quickDrawerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const dashRef = useRef<dashjs.MediaPlayerClass | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
+  const shakaRef = useRef<shaka.Player | null>(null);
 
+  const [playbackChannel, setPlaybackChannel] = useState<Channel | null>(channel);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [hasFreezeFrame, setHasFreezeFrame] = useState(false);
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number } | null>(null);
+  const stallRecoveryTimerRef = useRef<number | null>(null);
+  const bufferingIndicatorTimerRef = useRef<number | null>(null);
+  const [quickDrawerOpen, setQuickDrawerOpen] = useState(false);
+  const [quickDrawerFocusIdx, setQuickDrawerFocusIdx] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const [formatOverride, setFormatOverride] = useState<StreamFormat | null>(null);
+  const [playerEngine, setPlayerEngine] = useState<PlayerEngineMode>(() => {
+    try {
+      const saved = window.localStorage.getItem(PLAYER_ENGINE_STORAGE_KEY);
+      if (saved === 'auto' || saved === 'ffmpeg' || saved === 'shaka' || saved === 'native') {
+        return saved;
+      }
+    } catch {
+      // ignore storage access issues
+    }
+    return 'auto';
+  });
   const [autoProxyActive, setAutoProxyActive] = useState(false);
   const [userAllCodecs, setUserAllCodecs] = useState(false);
   const [autoTranscodeActive, setAutoTranscodeActive] = useState(false);
   const [transcodeFailed, setTranscodeFailed] = useState(false);
+  const transcodeFailedRef = useRef(false);
   const [resolvedFormat, setResolvedFormat] = useState<Channel['format'] | null>(null);
   const [hwCap, setHwCap] = useState<{ h264_4k: boolean; hevc_4k: boolean }>({
     h264_4k: true,
@@ -165,8 +263,22 @@ export function VideoPlayer({
   const [piconStage, setPiconStage] = useState<'primary' | 'proxy' | 'epg' | 'none'>('primary');
   const [epgTick, setEpgTick] = useState(() => Date.now());
   const [epgDetailIndex, setEpgDetailIndex] = useState(0);
+  const [localUpscaleMode, setLocalUpscaleMode] = useState<VideoUpscaleMode>(
+    videoUpscaleMode ?? 'cas',
+  );
+  const [upscalerDrawing, setUpscalerDrawing] = useState(false);
+  const [upscaleProxyBypassed, setUpscaleProxyBypassed] = useState(false);
+  const [upscaleToast, setUpscaleToast] = useState<string | null>(null);
+
+  const activeUpscaleMode: VideoUpscaleMode = videoUpscaleMode ?? localUpscaleMode;
 
   const osdTimerRef = useRef<number | null>(null);
+  const upscaleToastTimerRef = useRef<number | null>(null);
+  const zapTimerRef = useRef<number | null>(null);
+  const freezeTimeoutRef = useRef<number | null>(null);
+  const lastZapSwitchAtRef = useRef<number>(0);
+  const failedDirectTsUrlsRef = useRef<Set<string>>(new Set());
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
   const holdTimeoutRef = useRef<number | null>(null);
   const holdIntervalRef = useRef<number | null>(null);
   const holdPreviewClearRef = useRef<number | null>(null);
@@ -231,7 +343,12 @@ export function VideoPlayer({
     };
   }, []);
 
-  const triggerOsd = (durationMs = 5500) => {
+  const FULLSCREEN_OSD_MS = 12_000;
+  const WINDOWED_OSD_MS = 5_500;
+
+  const triggerOsd = (durationMs?: number) => {
+    const ms =
+      durationMs ?? (isNativeFullscreen || isPseudoFullscreen ? FULLSCREEN_OSD_MS : WINDOWED_OSD_MS);
     setOsdVisible(true);
     if (osdTimerRef.current !== null) {
       window.clearTimeout(osdTimerRef.current);
@@ -239,7 +356,48 @@ export function VideoPlayer({
     osdTimerRef.current = window.setTimeout(() => {
       setOsdVisible(false);
       osdTimerRef.current = null;
-    }, durationMs);
+    }, ms);
+  };
+
+  const captureFreezeFrame = () => {
+    const freezeCanvas = freezeCanvasRef.current;
+    const video = videoRef.current;
+    const upCanvas = canvasRef.current;
+    if (!freezeCanvas || !video) return false;
+    const vw = video.videoWidth || upCanvas?.width || 0;
+    const vh = video.videoHeight || upCanvas?.height || 0;
+    if (vw <= 0 || vh <= 0) return false;
+    try {
+      const targetW = Math.min(1280, Math.max(320, freezeCanvas.clientWidth || vw));
+      const targetH = Math.min(720, Math.max(180, freezeCanvas.clientHeight || vh));
+      freezeCanvas.width = targetW;
+      freezeCanvas.height = targetH;
+      const ctx = freezeCanvas.getContext('2d');
+      if (!ctx) return false;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, targetW, targetH);
+      const srcEl = upscalerDrawing && upCanvas && upCanvas.width > 0 ? upCanvas : video;
+      const srcW = srcEl === upCanvas ? upCanvas!.width : video.videoWidth;
+      const srcH = srcEl === upCanvas ? upCanvas!.height : video.videoHeight;
+      if (srcW <= 0 || srcH <= 0) return false;
+      const scale = Math.min(targetW / srcW, targetH / srcH);
+      const drawW = srcW * scale;
+      const drawH = srcH * scale;
+      const dx = (targetW - drawW) / 2;
+      const dy = (targetH - drawH) / 2;
+      ctx.drawImage(srcEl, dx, dy, drawW, drawH);
+      setHasFreezeFrame(true);
+      if (freezeTimeoutRef.current !== null) {
+        window.clearTimeout(freezeTimeoutRef.current);
+      }
+      freezeTimeoutRef.current = window.setTimeout(() => {
+        setHasFreezeFrame(false);
+        freezeTimeoutRef.current = null;
+      }, 2400);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   useEffect(() => {
@@ -248,9 +406,13 @@ export function VideoPlayer({
     setHoldSeekPreview(null);
     setFormatOverride(null);
     setAutoProxyActive(false);
+    setUpscaleProxyBypassed(false);
     setAutoTranscodeActive(false);
+    setUserAllCodecs(false);
+    transcodeFailedRef.current = false;
     setTranscodeFailed(false);
     setResolvedFormat(null);
+    setVideoDims(null);
     setRetryNonce(0);
     setEffectiveUrlOverride(null);
     setSeriesEpisodes([]);
@@ -259,11 +421,36 @@ export function VideoPlayer({
     setDuration(0);
     setTranscodeOffsetSec(0);
     onSeriesInfoLoaded?.(null);
-    if (channel) {
-      triggerOsd(5500);
-    } else {
-      setOsdVisible(false);
+
+    if (zapTimerRef.current !== null) {
+      window.clearTimeout(zapTimerRef.current);
+      zapTimerRef.current = null;
     }
+
+    if (!channel) {
+      setHasFreezeFrame(false);
+      setPlaybackChannel(null);
+      setOsdVisible(false);
+      setQuickDrawerOpen(false);
+      return;
+    }
+
+    captureFreezeFrame();
+    triggerOsd(isNativeFullscreen || isPseudoFullscreen ? FULLSCREEN_OSD_MS : WINDOWED_OSD_MS);
+
+    const now = Date.now();
+    const isRapidZap = now - lastZapSwitchAtRef.current < 360;
+    lastZapSwitchAtRef.current = now;
+
+    if (isRapidZap) {
+      zapTimerRef.current = window.setTimeout(() => {
+        setPlaybackChannel(channel);
+        zapTimerRef.current = null;
+      }, 190);
+    } else {
+      setPlaybackChannel(channel);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channel?.id, channel?.url, onSeriesInfoLoaded]);
 
   useEffect(() => {
@@ -292,11 +479,15 @@ export function VideoPlayer({
   useEffect(() => {
     const onFsChange = () => {
       const fsEl = document.fullscreenElement;
-      setIsNativeFullscreen(Boolean(fsEl && fsEl === containerRef.current));
+      const active = Boolean(fsEl && fsEl === containerRef.current);
+      setIsNativeFullscreen(active);
+      if (!active && !isPseudoFullscreen) {
+        setQuickDrawerOpen(false);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  }, [isPseudoFullscreen]);
 
   useEffect(() => {
     return () => {
@@ -307,12 +498,73 @@ export function VideoPlayer({
       if (osdTimerRef.current !== null) {
         window.clearTimeout(osdTimerRef.current);
       }
+      if (upscaleToastTimerRef.current !== null) {
+        window.clearTimeout(upscaleToastTimerRef.current);
+      }
+      if (zapTimerRef.current !== null) {
+        window.clearTimeout(zapTimerRef.current);
+      }
+      if (freezeTimeoutRef.current !== null) {
+        window.clearTimeout(freezeTimeoutRef.current);
+      }
+      if (stallRecoveryTimerRef.current !== null) {
+        window.clearTimeout(stallRecoveryTimerRef.current);
+      }
+      if (bufferingIndicatorTimerRef.current !== null) {
+        window.clearTimeout(bufferingIndicatorTimerRef.current);
+      }
     };
   }, []);
 
+  // Real-time WebGL GPU video upscaling & de-graining lifecycle
+  useEffect(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!channel || !video || !canvas) {
+      upscalerRef.current?.destroy();
+      upscalerRef.current = null;
+      setUpscalerDrawing(false);
+      return;
+    }
+
+    const handle = attachVideoUpscaler(
+      video,
+      canvas,
+      activeUpscaleMode,
+      setUpscalerDrawing,
+    );
+    upscalerRef.current = handle;
+
+    return () => {
+      handle.destroy();
+      if (upscalerRef.current === handle) {
+        upscalerRef.current = null;
+      }
+      setUpscalerDrawing(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel?.id]);
+
+  useEffect(() => {
+    upscalerRef.current?.updateMode(activeUpscaleMode);
+  }, [activeUpscaleMode]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      upscalerRef.current?.forceRedraw();
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [isNativeFullscreen, isPseudoFullscreen]);
+
+  useEffect(() => {
+    if ((isNativeFullscreen || isPseudoFullscreen) && channel) {
+      triggerOsd(FULLSCREEN_OSD_MS);
+    }
+  }, [isNativeFullscreen, isPseudoFullscreen]);
+
   // Fetch Xtream series episodes when a series channel with seriesMeta is selected
   useEffect(() => {
-    const meta = channel?.seriesMeta;
+    const meta = playbackChannel?.seriesMeta;
     if (!meta) return;
     let cancelled = false;
     setLoadingEpisodes(true);
@@ -357,7 +609,9 @@ export function VideoPlayer({
     return () => {
       cancelled = true;
     };
-  }, [channel?.id, channel?.seriesMeta, onSeriesInfoLoaded]);
+  }, [playbackChannel?.id, playbackChannel?.seriesMeta, onSeriesInfoLoaded]);
+
+  const upscaleProxyWanted = activeUpscaleMode !== 'off';
 
   useEffect(() => {
     const video = videoRef.current;
@@ -368,26 +622,7 @@ export function VideoPlayer({
       const player = mpegtsRef.current;
       if (!player) return;
       mpegtsRef.current = null;
-      try {
-        player.pause();
-      } catch {
-        // ignore teardown errors
-      }
-      try {
-        player.unload();
-      } catch {
-        // ignore teardown errors
-      }
-      try {
-        player.detachMediaElement();
-      } catch {
-        // ignore teardown errors
-      }
-      try {
-        player.destroy();
-      } catch {
-        // ignore teardown errors
-      }
+      destroySafeMpegtsPlayer(player);
     };
 
     const destroyDash = () => {
@@ -401,6 +636,13 @@ export function VideoPlayer({
       }
     };
 
+    const destroyShaka = () => {
+      const player = shakaRef.current;
+      if (!player) return;
+      shakaRef.current = null;
+      player.destroy().catch(() => {});
+    };
+
     const cleanup = () => {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -408,6 +650,7 @@ export function VideoPlayer({
       }
       destroyDash();
       destroyMpegts();
+      destroyShaka();
       video.oncanplay = null;
       video.onerror = null;
       video.removeAttribute('src');
@@ -418,13 +661,13 @@ export function VideoPlayer({
     setErrorMsg(null);
     setErrorDetail(null);
 
-    if (!channel) {
+    if (!playbackChannel) {
       setIsPlaying(false);
       setIsBuffering(false);
       return;
     }
 
-    const activeStreamUrl = effectiveUrlOverride || channel.url;
+    const activeStreamUrl = effectiveUrlOverride || playbackChannel.url;
     if (!activeStreamUrl) {
       setIsPlaying(false);
       setIsBuffering(loadingEpisodes);
@@ -435,11 +678,17 @@ export function VideoPlayer({
       typeof window !== 'undefined' && window.location.protocol === 'https:';
     const isHttpStream = activeStreamUrl.trim().toLowerCase().startsWith('http://');
     const isRtspUrl = /^rtsps?:\/\//i.test(activeStreamUrl.trim());
-    const shouldUseProxy =
-      !isRtspUrl && (useStreamProxy || autoProxyActive || (isHttpsPage && isHttpStream));
+    const needsMixedContentProxy = isHttpsPage && isHttpStream;
+    const isDirectVodFile =
+      (playbackChannel.contentType === 'vod' || playbackChannel.contentType === 'series') &&
+      /\.(mp4|m4v|mov|webm)(\?.*)?$/i.test(activeStreamUrl.trim());
     const shouldTranscode =
-      ((userAllCodecs || autoTranscodeActive || decoderMode === 'sw' || isRtspUrl) &&
-        !transcodeFailed);
+      (playerEngine === 'ffmpeg' ||
+        userAllCodecs ||
+        autoTranscodeActive ||
+        (playerEngine === 'auto' && decoderMode === 'sw') ||
+        isRtspUrl) &&
+      !transcodeFailedRef.current;
 
     const startPlayback = async () => {
       setIsBuffering(true);
@@ -449,7 +698,7 @@ export function VideoPlayer({
           ? formatOverride
           : preferredFormat !== 'auto'
             ? preferredFormat
-            : channel.format;
+            : playbackChannel.format;
 
       if (isRtspUrl) {
         effectiveFormat = 'rtsp';
@@ -457,44 +706,159 @@ export function VideoPlayer({
 
       if (shouldTranscode) {
         const allowHevcCopy = decoderMode === 'hw_plus' && hwCap.hevc_4k;
-        setResolvedFormat(effectiveFormat === 'unknown' ? 'mp4' : effectiveFormat);
-        const transcodeUrl = `/api/iptv/transcode-stream?url=${encodeURIComponent(activeStreamUrl)}${
-          transcodeOffsetSec > 0 ? `&ss=${transcodeOffsetSec}` : ''
-        }${allowHevcCopy ? '&allowHevcCopy=1' : ''}`;
-        video.src = transcodeUrl;
-        video.oncanplay = () => {
-          if (!cancelled) setIsBuffering(false);
-        };
-        video.onerror = () => {
+        const isVodOrSeries =
+          playbackChannel.contentType === 'vod' || playbackChannel.contentType === 'series';
+        const useTsMseTranscode =
+          !isVodOrSeries &&
+          transcodeOffsetSec === 0 &&
+          mpegts.getFeatureList().mseLivePlayback;
+
+        setResolvedFormat(effectiveFormat === 'unknown' ? (useTsMseTranscode ? 'ts' : 'mp4') : effectiveFormat);
+
+        const startFmp4Transcode = () => {
           if (cancelled) return;
-          setIsBuffering(false);
-          setTranscodeFailed(true);
-          setAutoTranscodeActive(false);
-          setErrorMsg(
-            isRtspUrl
-              ? 'RTSP tok nije dostupan u pregledniku ili je poslužitelj nedostupan.'
-              : 'Stream se trenutačno ne može reproducirati u pregledniku.',
-          );
-          setErrorDetail(
-            'Dekoder nije mogao obraditi ovaj izvor (tok je nedostupan, kriptiran ili blokiran).',
-          );
-        };
-        video
-          .play()
-          .then(() => {
+          const fmp4Url = `/api/iptv/transcode-stream?url=${encodeURIComponent(activeStreamUrl)}${
+            transcodeOffsetSec > 0 ? `&ss=${transcodeOffsetSec}` : ''
+          }${allowHevcCopy ? '&allowHevcCopy=1' : ''}`;
+          video.src = fmp4Url;
+          video.oncanplay = () => {
             if (!cancelled) {
               setIsBuffering(false);
-              setIsPlaying(true);
+              setHasFreezeFrame(false);
             }
-          })
-          .catch(() => {
-            if (!cancelled) setIsBuffering(false);
-          });
+          };
+          video.onerror = () => {
+            if (cancelled) return;
+            setIsBuffering(false);
+            setHasFreezeFrame(false);
+            transcodeFailedRef.current = true;
+            setTranscodeFailed(true);
+            setErrorMsg(
+              isRtspUrl
+                ? 'RTSP tok nije dostupan u pregledniku ili je poslužitelj nedostupan.'
+                : 'FFmpeg nije mogao reproducirati ovaj stream u pregledniku.',
+            );
+            setErrorDetail(
+              'Izvorni poslužitelj streama ne odgovara, odbija vezu (HTTP 403/429) ili je tok privremeno nedostupan. Pokušajte ponovno ili otvorite u VLC-u.',
+            );
+          };
+          video
+            .play()
+            .then(() => {
+              if (!cancelled) {
+                setIsBuffering(false);
+                setIsPlaying(true);
+                setHasFreezeFrame(false);
+              }
+            })
+            .catch(() => {
+              if (!cancelled) setIsBuffering(false);
+            });
+        };
+
+        if (useTsMseTranscode) {
+          const tsTranscodeUrl = `/api/iptv/transcode-stream?url=${encodeURIComponent(activeStreamUrl)}&container=ts`;
+          try {
+            const player = createSafeMpegtsPlayer(
+              {
+                type: 'mpegts',
+                isLive: true,
+                url: tsTranscodeUrl,
+              },
+              {
+                enableWorker: false,
+                enableStashBuffer: true,
+                stashInitialSize: prefer4k ? 512 : 256,
+                liveBufferLatencyChasing: false,
+                fixAudioTimestampGap: true,
+                lazyLoad: false,
+                autoCleanupSourceBuffer: true,
+                autoCleanupMaxBackwardDuration: 25,
+                autoCleanupMinBackwardDuration: 12,
+              },
+            );
+            mpegtsRef.current = player;
+            player.on(mpegts.Events.ERROR, (errorType, _errorDetailCode, errorInfo) => {
+              if (cancelled) return;
+              destroyMpegts();
+              const info = errorInfo as { code?: number; msg?: string } | undefined;
+              const isNetworkFail =
+                String(errorType) === String(mpegts.ErrorTypes.NETWORK_ERROR) ||
+                info?.code === 429 ||
+                info?.code === 502;
+              if (isNetworkFail) {
+                setIsBuffering(false);
+                setHasFreezeFrame(false);
+                transcodeFailedRef.current = true;
+                setTranscodeFailed(true);
+                setErrorMsg(
+                  info?.code === 429
+                    ? 'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429).'
+                    : 'FFmpeg nije mogao dohvatiti ili obraditi ovaj stream.',
+                );
+                setErrorDetail(
+                  info?.code === 429
+                    ? 'Pričekajte nekoliko sekundi pa pokušajte ponovno ili otvorite stream u VLC-u.'
+                    : 'Izvorni poslužitelj je nedostupan, odbija vezu ili je tok kriptiran.',
+                );
+                return;
+              }
+              startFmp4Transcode();
+            });
+            player.attachMediaElement(video);
+            player.load();
+            video.oncanplay = () => {
+              if (!cancelled) {
+                setIsBuffering(false);
+                setHasFreezeFrame(false);
+              }
+            };
+            video
+              .play()
+              .then(() => {
+                if (!cancelled) {
+                  setIsBuffering(false);
+                  setIsPlaying(true);
+                  setHasFreezeFrame(false);
+                }
+              })
+              .catch(() => {
+                if (!cancelled) setIsBuffering(false);
+              });
+          } catch {
+            destroyMpegts();
+            startFmp4Transcode();
+          }
+          return;
+        }
+
+        startFmp4Transcode();
         return;
       }
 
       let isMpegTsVerified = false;
-      if (effectiveFormat === 'unknown' || effectiveFormat === 'ts') {
+      const cachedFmt = getCachedStreamFormat(activeStreamUrl, playbackChannel.sourceId);
+      const hasExplicitTsSignal =
+        formatOverride === 'ts' ||
+        /\.ts(\?.*)?$/i.test(activeStreamUrl) ||
+        /[?&](?:type|output|format)=(?:ts|mpegts)(?:&|$)/i.test(activeStreamUrl);
+      const canFastSkipProbe =
+        (effectiveFormat === 'ts' &&
+          (formatOverride === 'ts' ||
+            ((cachedFmt?.format === 'ts' && cachedFmt.isMpegTsVerified) ||
+              hasExplicitTsSignal)) &&
+          !failedDirectTsUrlsRef.current.has(activeStreamUrl)) ||
+        (effectiveFormat === 'unknown' && Boolean(cachedFmt)) ||
+        playerEngine === 'native';
+
+      if (canFastSkipProbe) {
+        if (effectiveFormat === 'unknown' && cachedFmt) {
+          effectiveFormat = cachedFmt.format;
+          isMpegTsVerified = cachedFmt.isMpegTsVerified;
+        } else if (effectiveFormat === 'ts') {
+          isMpegTsVerified = true;
+        }
+      } else if (effectiveFormat === 'unknown' || effectiveFormat === 'ts') {
         try {
           const probeRes = await fetch(
             `/api/iptv/probe-stream?url=${encodeURIComponent(activeStreamUrl)}`,
@@ -508,16 +872,33 @@ export function VideoPlayer({
             error?: string;
           };
           if (probe.ok === false && probe.status && probe.status >= 400) {
-            setIsBuffering(false);
-            setErrorMsg('Stream trenutačno nije dostupan na izvornom poslužitelju.');
-            setErrorDetail(
-              probe.error || `Izvorni poslužitelj vratio je HTTP status ${probe.status}.`,
-            );
-            return;
-          }
-          isMpegTsVerified = Boolean(probe.isMpegTsVerified);
-          if (probe.format && probe.format !== 'unknown') {
-            effectiveFormat = probe.format;
+            // If Cloud Run IP hit HTTP 429 on an HTTPS stream, try direct browser playback instead of blocking
+            if (probe.status === 429 && !isHttpStream) {
+              effectiveFormat = probe.format && probe.format !== 'unknown' ? probe.format : 'm3u8';
+            } else {
+              setIsBuffering(false);
+              setHasFreezeFrame(false);
+              setErrorMsg(
+                probe.status === 429
+                  ? 'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429).'
+                  : 'Stream trenutačno nije dostupan na izvornom poslužitelju.',
+              );
+              setErrorDetail(
+                probe.error || `Izvorni poslužitelj vratio je HTTP status ${probe.status}.`,
+              );
+              return;
+            }
+          } else {
+            isMpegTsVerified = Boolean(probe.isMpegTsVerified);
+            if (probe.format && probe.format !== 'unknown') {
+              effectiveFormat = probe.format;
+              setCachedStreamFormat(
+                activeStreamUrl,
+                effectiveFormat,
+                isMpegTsVerified,
+                playbackChannel.sourceId,
+              );
+            }
           }
         } catch {
           // Nastavi s fallback detekcijom ako probe ne odgovori
@@ -534,7 +915,8 @@ export function VideoPlayer({
         else if (lower.includes('.mp4')) effectiveFormat = 'mp4';
         else if (lower.includes('.mkv')) effectiveFormat = 'mkv';
         else if (isMpegTsVerified) effectiveFormat = 'ts';
-        else {
+        else if (playerEngine === 'shaka') effectiveFormat = 'm3u8';
+        else if (playerEngine !== 'native') {
           setAutoTranscodeActive(true);
           return;
         }
@@ -542,43 +924,200 @@ export function VideoPlayer({
 
       setResolvedFormat(effectiveFormat);
 
-      if (effectiveFormat === 'rtsp' && !transcodeFailed) {
+      if (effectiveFormat === 'rtsp' && !transcodeFailedRef.current) {
         setAutoTranscodeActive(true);
         return;
       }
 
       // Native browser <video> cannot decode Matroska (.mkv) directly -> route through FFmpeg
-      if (effectiveFormat === 'mkv' && !transcodeFailed) {
+      if (effectiveFormat === 'mkv' && playerEngine === 'auto' && !transcodeFailedRef.current) {
         setAutoTranscodeActive(true);
         return;
       }
 
       // If marked .ts but server probe did NOT confirm 0x47 MPEG-TS / FLV sync bytes, route through FFmpeg unless user forced .ts override
-      if (effectiveFormat === 'ts' && !isMpegTsVerified && formatOverride !== 'ts' && !transcodeFailed) {
+      if (
+        playerEngine === 'auto' &&
+        effectiveFormat === 'ts' &&
+        !isMpegTsVerified &&
+        formatOverride !== 'ts' &&
+        !transcodeFailedRef.current
+      ) {
         setAutoTranscodeActive(true);
         return;
       }
+
+      // Compute proxy requirement AFTER format resolution so HTTPS .m3u8/.ts/.dash go direct from browser IP
+      const isMseStream =
+        effectiveFormat === 'm3u8' ||
+        effectiveFormat === 'ts' ||
+        effectiveFormat === 'dash' ||
+        /\.(m3u8|ts|mpd)(\?.*)?$/i.test(activeStreamUrl.trim());
+      const needsUpscaleProxy =
+        upscaleProxyWanted &&
+        !upscaleProxyBypassed &&
+        !isDirectVodFile &&
+        !isMseStream &&
+        /^https?:\/\//i.test(activeStreamUrl.trim());
+      const shouldUseProxy =
+        !isRtspUrl &&
+        (useStreamProxy || autoProxyActive || needsMixedContentProxy || needsUpscaleProxy);
 
       const playbackUrl = shouldUseProxy
         ? `/api/iptv/stream-proxy?url=${encodeURIComponent(activeStreamUrl)}`
         : activeStreamUrl;
 
-      const failWithDetails = (detail: string, allowTranscodeFallback = true) => {
+      const failWithDetails = (
+        detail: string,
+        allowTranscodeFallback = true,
+        allowProxyFallback = true,
+      ) => {
         if (cancelled) return;
         destroyDash();
         destroyMpegts();
-        if (allowTranscodeFallback && !transcodeFailed && !autoTranscodeActive) {
+        destroyShaka();
+        if (needsUpscaleProxy && !useStreamProxy && !autoProxyActive && !needsMixedContentProxy) {
+          setUpscaleProxyBypassed(true);
+          return;
+        }
+        if (allowTranscodeFallback && !transcodeFailedRef.current && !autoTranscodeActive) {
           setAutoTranscodeActive(true);
           return;
         }
-        if (!shouldUseProxy && !autoProxyActive && !isRtspUrl) {
+        if (allowProxyFallback && !shouldUseProxy && !autoProxyActive && !isRtspUrl) {
           setAutoProxyActive(true);
           return;
         }
         setIsBuffering(false);
+        setHasFreezeFrame(false);
         setErrorMsg('Format ili stream trenutačno nije dostupan u pregledniku.');
         setErrorDetail(detail);
       };
+
+      if (playerEngine === 'shaka') {
+        if (shaka.Player.isBrowserSupported()) {
+          try {
+            if (!shakaPolyfillsInstalled) {
+              shaka.polyfill.installAll();
+              shakaPolyfillsInstalled = true;
+            }
+            const shakaPlayer = new shaka.Player();
+            shakaRef.current = shakaPlayer;
+            shakaPlayer.configure({
+              streaming: {
+                bufferingGoal: prefer4k ? 40 : 25,
+                rebufferingGoal: 2,
+                bufferBehind: 30,
+                retryParameters: {
+                  maxAttempts: 2,
+                  baseDelay: 1000,
+                  backoffFactor: 2,
+                  fuzzFactor: 0.3,
+                  timeout: 15000,
+                },
+              },
+              manifest: {
+                retryParameters: {
+                  maxAttempts: 2,
+                  baseDelay: 1000,
+                  backoffFactor: 2,
+                  fuzzFactor: 0.3,
+                  timeout: 12000,
+                },
+              },
+            });
+            shakaPlayer.addEventListener('error', (event: unknown) => {
+              if (cancelled) return;
+              const detail = (
+                event as { detail?: { code?: number; category?: number; data?: unknown[] } }
+              )?.detail;
+              const errData = Array.isArray(detail?.data) ? detail.data : [];
+              const has429 = errData.some((item) => item === 429 || String(item).includes('429'));
+              destroyShaka();
+              if (has429) {
+                failWithDetails(
+                  'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429). Pričekajte nekoliko sekundi ili uključite FFmpeg / Proxy.',
+                  false,
+                  false,
+                );
+                return;
+              }
+              failWithDetails(
+                `Shaka Player nije mogao reproducirati tok (kod ${detail?.code ?? 'nepoznat'}). Pokušajte FFmpeg dekoder za HEVC/AC-3/TS kanale.`,
+                true,
+                true,
+              );
+            });
+            await shakaPlayer.attach(video);
+            if (cancelled) {
+              destroyShaka();
+              return;
+            }
+            const mimeHint =
+              effectiveFormat === 'dash'
+                ? 'application/dash+xml'
+                : effectiveFormat === 'm3u8'
+                  ? 'application/x-mpegurl'
+                  : undefined;
+            await shakaPlayer.load(playbackUrl, undefined, mimeHint);
+            if (cancelled) {
+              destroyShaka();
+              return;
+            }
+            setIsBuffering(false);
+            setHasFreezeFrame(false);
+            video
+              .play()
+              .then(() => setIsPlaying(true))
+              .catch(() => setIsPlaying(false));
+          } catch (err) {
+            destroyShaka();
+            const msg = err instanceof Error ? err.message : String(err || '');
+            if (msg.includes('429')) {
+              failWithDetails(
+                'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429).',
+                false,
+                false,
+              );
+            } else {
+              failWithDetails(
+                'Shaka Player nije podržao ovaj stream format ili kodek. Pokušajte FFmpeg dekoder.',
+                true,
+                true,
+              );
+            }
+          }
+          return;
+        }
+      }
+
+      if (playerEngine === 'native') {
+        video.src = playbackUrl;
+        video.oncanplay = () => {
+          if (!cancelled) {
+            setIsBuffering(false);
+            setHasFreezeFrame(false);
+          }
+        };
+        video.onerror = () => {
+          setHasFreezeFrame(false);
+          failWithDetails(
+            'Izvorni browser player nije mogao dekodirati ovaj tok. Prebacite na FFmpeg (Svi kodeci) ili Auto.',
+            true,
+            true,
+          );
+        };
+        video
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+            setHasFreezeFrame(false);
+          })
+          .catch(() => {
+            if (!cancelled) setIsBuffering(false);
+          });
+        return;
+      }
 
       if (effectiveFormat === 'dash') {
         try {
@@ -624,18 +1163,50 @@ export function VideoPlayer({
         if (Hls.isSupported()) {
           const hls = new Hls({
             enableWorker: false,
-            lowLatencyMode: decoderMode !== 'hw_plus',
+            lowLatencyMode: false,
+            startFragPrefetch: true,
             capLevelToPlayerSize: !prefer4k,
-            maxBufferLength: prefer4k ? 35 : 24,
-            maxMaxBufferLength: prefer4k ? 60 : 45,
-            maxBufferSize: prefer4k ? 120 * 1000 * 1000 : 60 * 1000 * 1000,
+            abrEwmaDefaultEstimate: prefer4k ? 12_000_000 : 5_000_000,
+            maxBufferLength: prefer4k ? 45 : 30,
+            maxMaxBufferLength: prefer4k ? 90 : 60,
+            backBufferLength: 30,
+            maxBufferSize: prefer4k ? 140 * 1000 * 1000 : 80 * 1000 * 1000,
+            maxBufferHole: 0.6,
+            highBufferWatchdogPeriod: 2,
+            nudgeOffset: 0.25,
+            nudgeMaxRetry: 10,
+            liveSyncDurationCount: 3,
+            liveMaxLatencyDurationCount: 10,
+            fragLoadingMaxRetry: 4,
+            fragLoadingRetryDelay: 800,
+            levelLoadingMaxRetry: 2,
+            levelLoadingRetryDelay: 1000,
+            manifestLoadingMaxRetry: 1,
+            manifestLoadingRetryDelay: 1200,
           });
           hlsRef.current = hls;
           hls.loadSource(playbackUrl);
           hls.attachMedia(video);
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
             if (cancelled) return;
+            setCachedStreamFormat(activeStreamUrl, 'm3u8', false, playbackChannel.sourceId);
+            if (prefer4k && data.levels && data.levels.length > 1) {
+              let bestIdx = 0;
+              let bestPixels = 0;
+              data.levels.forEach((lvl, idx) => {
+                const px = (lvl.width || 0) * (lvl.height || 0);
+                if (px >= bestPixels) {
+                  bestPixels = px;
+                  bestIdx = idx;
+                }
+              });
+              if (bestPixels > 0) {
+                hls.startLevel = bestIdx;
+                hls.nextLevel = bestIdx;
+              }
+            }
             setIsBuffering(false);
+            setHasFreezeFrame(false);
             video
               .play()
               .then(() => setIsPlaying(true))
@@ -650,9 +1221,20 @@ export function VideoPlayer({
             const detailsStr = String(data.details || '');
             const code = data.response?.code;
 
+            if (code === 429) {
+              // Stop immediately on rate-limit so we don't compound HTTP 429 with extra probes/retries
+              failWithDetails(
+                'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429). Pričekajte nekoliko sekundi pa pokušajte ponovno ili promijenite Proxy postavku.',
+                false,
+                false,
+              );
+              return;
+            }
+
             if (
-              detailsStr.includes('manifestParsingError') ||
-              detailsStr.includes('manifestLoadError')
+              (!code || code < 400) &&
+              (detailsStr.includes('manifestParsingError') ||
+                detailsStr.includes('manifestLoadError'))
             ) {
               try {
                 const probeRes = await fetch(
@@ -665,6 +1247,14 @@ export function VideoPlayer({
                   format?: Channel['format'];
                   error?: string;
                 };
+                if (probe.status === 429) {
+                  failWithDetails(
+                    'Poslužitelj streama trenutačno ograničava broj zahtjeva (HTTP 429). Pričekajte nekoliko sekundi pa pokušajte ponovno.',
+                    false,
+                    false,
+                  );
+                  return;
+                }
                 if (probe.format === 'ts' && formatOverride !== 'ts') {
                   setFormatOverride('ts');
                   return;
@@ -726,7 +1316,7 @@ export function VideoPlayer({
 
       if (effectiveFormat === 'ts') {
         if (mpegts.getFeatureList().mseLivePlayback) {
-          const player = mpegts.createPlayer(
+          const player = createSafeMpegtsPlayer(
             {
               type: 'mpegts',
               isLive: true,
@@ -735,15 +1325,20 @@ export function VideoPlayer({
             {
               enableWorker: false,
               enableStashBuffer: true,
-              stashInitialSize: decoderMode === 'hw_plus' || prefer4k ? 512 : 192,
+              stashInitialSize: prefer4k ? 512 : 320,
               liveBufferLatencyChasing: false,
+              fixAudioTimestampGap: true,
+              lazyLoad: false,
               autoCleanupSourceBuffer: true,
-              autoCleanupMaxBackwardDuration: 20,
-              autoCleanupMinBackwardDuration: 10,
+              autoCleanupMaxBackwardDuration: 25,
+              autoCleanupMinBackwardDuration: 12,
             },
           );
           mpegtsRef.current = player;
           player.on(mpegts.Events.ERROR, (errorType, errorDetailCode) => {
+            if (cancelled) return;
+            failedDirectTsUrlsRef.current.add(activeStreamUrl);
+            invalidateCachedStreamFormat(activeStreamUrl, playbackChannel.sourceId);
             destroyMpegts();
             failWithDetails(
               `MPEG-TS MSE nije mogao dekodirati tok (${String(errorType)}: ${String(errorDetailCode)}). Mogući HEVC/H.265 video ili AC-3 zvuk.`,
@@ -753,7 +1348,11 @@ export function VideoPlayer({
           player.attachMediaElement(video);
           player.load();
           video.oncanplay = () => {
-            if (!cancelled) setIsBuffering(false);
+            if (!cancelled) {
+              setCachedStreamFormat(activeStreamUrl, 'ts', true, playbackChannel.sourceId);
+              setIsBuffering(false);
+              setHasFreezeFrame(false);
+            }
           };
           video
             .play()
@@ -761,6 +1360,7 @@ export function VideoPlayer({
               if (!cancelled) {
                 setIsBuffering(false);
                 setIsPlaying(true);
+                setHasFreezeFrame(false);
               }
             })
             .catch(() => setIsBuffering(false));
@@ -772,16 +1372,23 @@ export function VideoPlayer({
 
       video.src = playbackUrl;
       video.oncanplay = () => {
-        if (!cancelled) setIsBuffering(false);
+        if (!cancelled) {
+          setIsBuffering(false);
+          setHasFreezeFrame(false);
+        }
       };
       video.onerror = () => {
+        setHasFreezeFrame(false);
         const detail =
           'Video element nije mogao dekodirati stream (mogući HEVC/AC-3/DTS kodek ili CORS).';
         failWithDetails(detail, true);
       };
       video
         .play()
-        .then(() => setIsPlaying(true))
+        .then(() => {
+          setIsPlaying(true);
+          setHasFreezeFrame(false);
+        })
         .catch(() => {
           if (!cancelled) {
             setIsBuffering(false);
@@ -798,17 +1405,19 @@ export function VideoPlayer({
   }, [
     autoProxyActive,
     autoTranscodeActive,
-    channel,
     decoderMode,
     effectiveUrlOverride,
     formatOverride,
     hwCap.hevc_4k,
     loadingEpisodes,
+    playbackChannel,
+    playerEngine,
     prefer4k,
     preferredFormat,
     retryNonce,
-    transcodeFailed,
     transcodeOffsetSec,
+    upscaleProxyBypassed,
+    upscaleProxyWanted,
     useStreamProxy,
     userAllCodecs,
   ]);
@@ -1010,7 +1619,7 @@ export function VideoPlayer({
     } else {
       setIsPseudoFullscreen(true);
     }
-    triggerOsd(5000);
+    triggerOsd(FULLSCREEN_OSD_MS);
   };
 
   const exitFullscreen = () => {
@@ -1018,7 +1627,7 @@ export function VideoPlayer({
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
-    triggerOsd(4000);
+    triggerOsd(WINDOWED_OSD_MS);
   };
 
   const handleFullscreen = () => {
@@ -1029,11 +1638,88 @@ export function VideoPlayer({
     }
   };
 
+  const cycleUpscaleMode = () => {
+    const idx = UPSCALE_MODE_ORDER.indexOf(activeUpscaleMode);
+    const next = UPSCALE_MODE_ORDER[(idx + 1) % UPSCALE_MODE_ORDER.length];
+    if (onChangeUpscaleMode) {
+      onChangeUpscaleMode(next);
+    } else {
+      setLocalUpscaleMode(next);
+    }
+    setUpscaleProxyBypassed(false);
+    setUpscaleToast(UPSCALE_MODE_META[next].label);
+    if (upscaleToastTimerRef.current !== null) {
+      window.clearTimeout(upscaleToastTimerRef.current);
+    }
+    upscaleToastTimerRef.current = window.setTimeout(() => {
+      setUpscaleToast(null);
+      upscaleToastTimerRef.current = null;
+    }, 2600);
+    triggerOsd(4500);
+  };
+
+  const cyclePlayerEngine = () => {
+    const idx = PLAYER_ENGINE_ORDER.indexOf(playerEngine);
+    const next = PLAYER_ENGINE_ORDER[(idx + 1) % PLAYER_ENGINE_ORDER.length];
+    setPlayerEngine(next);
+    try {
+      window.localStorage.setItem(PLAYER_ENGINE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage failures
+    }
+    transcodeFailedRef.current = false;
+    setTranscodeFailed(false);
+    setAutoTranscodeActive(false);
+    setUserAllCodecs(false);
+    setRetryNonce((n) => n + 1);
+    setUpscaleToast(`Player: ${PLAYER_ENGINE_META[next].label}`);
+    if (upscaleToastTimerRef.current !== null) {
+      window.clearTimeout(upscaleToastTimerRef.current);
+    }
+    upscaleToastTimerRef.current = window.setTimeout(() => {
+      setUpscaleToast(null);
+      upscaleToastTimerRef.current = null;
+    }, 2600);
+    triggerOsd(4500);
+  };
+
+  const selectPlayerEngine = (next: PlayerEngineMode) => {
+    setPlayerEngine(next);
+    try {
+      window.localStorage.setItem(PLAYER_ENGINE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage failures
+    }
+    transcodeFailedRef.current = false;
+    setTranscodeFailed(false);
+    setAutoTranscodeActive(false);
+    setUserAllCodecs(false);
+    setRetryNonce((n) => n + 1);
+  };
+
   const contentType = channel
     ? channel.contentType || detectContentType(channel.group, channel.url, channel.name)
     : 'live';
-  const transcodeActive = (userAllCodecs || autoTranscodeActive || decoderMode === 'sw') && !transcodeFailed;
+  const transcodeActive =
+    (playerEngine === 'ffmpeg' ||
+      userAllCodecs ||
+      autoTranscodeActive ||
+      (playerEngine === 'auto' && decoderMode === 'sw')) &&
+    !transcodeFailed;
   const activeStreamUrl = effectiveUrlOverride || channel?.url || '';
+
+  const openQuickDrawer = () => {
+    if (quickChannels.length === 0) return;
+    const currentIdx = channel
+      ? quickChannels.findIndex((item) => item.channel.id === channel.id)
+      : 0;
+    setQuickDrawerFocusIdx(currentIdx >= 0 ? currentIdx : 0);
+    setQuickDrawerOpen(true);
+    triggerOsd(FULLSCREEN_OSD_MS);
+    window.requestAnimationFrame(() => {
+      quickDrawerRef.current?.focus();
+    });
+  };
 
   // Fire TV & Android TV Remote Media Key bindings
   useEffect(() => {
@@ -1049,11 +1735,47 @@ export function VideoPlayer({
         }
         return;
       }
+      if (isFullscreen && quickDrawerOpen) {
+        if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowLeft' || e.key === 'l' || e.key === 'L') {
+          e.preventDefault();
+          setQuickDrawerOpen(false);
+          containerRef.current?.focus();
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setQuickDrawerFocusIdx((prev) =>
+            quickChannels.length > 0 ? Math.min(quickChannels.length - 1, prev + 1) : 0,
+          );
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setQuickDrawerFocusIdx((prev) => Math.max(0, prev - 1));
+          return;
+        }
+        if (e.key === 'Enter' || e.key === ' ' || e.key === 'Select') {
+          const picked = quickChannels[quickDrawerFocusIdx];
+          if (picked && onSelectQuickChannel) {
+            e.preventDefault();
+            onSelectQuickChannel(picked.channel);
+            triggerOsd(FULLSCREEN_OSD_MS);
+          }
+          return;
+        }
+      }
+      if (isFullscreen && (e.key === 'l' || e.key === 'L' || e.key === 'ArrowLeft') && quickChannels.length > 0 && !e.shiftKey) {
+        if (e.key === 'l' || e.key === 'L' || target === containerRef.current || target?.tagName === 'VIDEO') {
+          e.preventDefault();
+          openQuickDrawer();
+          return;
+        }
+      }
       if (isFullscreen && (e.key === 'ArrowUp' || e.key === 'ChannelUp' || e.key === 'PageUp')) {
         if (onPreviousChannel) {
           e.preventDefault();
           onPreviousChannel();
-          triggerOsd(5500);
+          triggerOsd(FULLSCREEN_OSD_MS);
         }
         return;
       }
@@ -1061,7 +1783,7 @@ export function VideoPlayer({
         if (onNextChannel) {
           e.preventDefault();
           onNextChannel();
-          triggerOsd(5500);
+          triggerOsd(FULLSCREEN_OSD_MS);
         }
         return;
       }
@@ -1176,21 +1898,27 @@ export function VideoPlayer({
       : 0;
 
   const showControlsOverlay =
-    osdVisible || !isPlaying || Boolean(holdSeekPreview) || contentType !== 'live';
+    osdVisible || !isPlaying || Boolean(holdSeekPreview) || (!isFullscreen && contentType !== 'live');
 
   return (
     <div
       id="wizard-video-player"
       ref={containerRef}
       tabIndex={channel ? 0 : -1}
-      onPointerMove={() => {
-        if (channel) triggerOsd(4500);
+      onPointerMove={(e) => {
+        if (!channel) return;
+        const last = lastPointerPosRef.current;
+        if (last && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 5) {
+          return;
+        }
+        lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+        triggerOsd(isFullscreen ? FULLSCREEN_OSD_MS : 4500);
       }}
       onTouchStart={() => {
-        if (channel) triggerOsd(5000);
+        if (channel) triggerOsd(isFullscreen ? FULLSCREEN_OSD_MS : 5000);
       }}
       onFocus={() => {
-        if (channel) triggerOsd(4500);
+        if (channel) triggerOsd(isFullscreen ? FULLSCREEN_OSD_MS : 4500);
       }}
       onKeyDown={(e) => {
         if (!channel || epgDetailsOpen) return;
@@ -1221,14 +1949,14 @@ export function VideoPlayer({
         if (isFullscreen && isContainerTarget && isOkKey) {
           e.preventDefault();
           togglePlay();
-          triggerOsd(4500);
+          triggerOsd(FULLSCREEN_OSD_MS);
         }
       }}
-      className={
+      className={`${
         isPseudoFullscreen
           ? 'fixed inset-0 z-50 w-screen h-screen bg-black overflow-hidden group outline-none'
           : 'relative w-full aspect-video bg-[#080B12] border sv-border rounded-xl overflow-hidden group outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]'
-      }
+      } ${isFullscreen && !showControlsOverlay && isPlaying && !epgDetailsOpen ? 'cursor-none' : ''}`}
     >
       {!channel ? (
         <div className="relative w-full h-full flex items-center justify-center">
@@ -1274,11 +2002,111 @@ export function VideoPlayer({
         <>
           <video
             ref={videoRef}
-            className="w-full h-full object-contain bg-black"
+            preload="auto"
+            className={`w-full h-full object-contain bg-black transition-opacity duration-150 ${
+              upscalerDrawing && activeUpscaleMode !== 'off'
+                ? 'opacity-[0.001]'
+                : 'opacity-100'
+            }`}
             playsInline
-            onClick={() => triggerOsd(5000)}
+            onClick={() => {
+              if (isFullscreen && osdVisible && isPlaying) {
+                if (osdTimerRef.current !== null) {
+                  window.clearTimeout(osdTimerRef.current);
+                  osdTimerRef.current = null;
+                }
+                setOsdVisible(false);
+              } else {
+                triggerOsd(isFullscreen ? FULLSCREEN_OSD_MS : WINDOWED_OSD_MS);
+              }
+            }}
             onDoubleClick={handleFullscreen}
-            onPlay={() => setIsPlaying(true)}
+            onPlay={() => {
+              setIsPlaying(true);
+              setHasFreezeFrame(false);
+            }}
+            onPlaying={() => {
+              if (bufferingIndicatorTimerRef.current !== null) {
+                window.clearTimeout(bufferingIndicatorTimerRef.current);
+                bufferingIndicatorTimerRef.current = null;
+              }
+              if (stallRecoveryTimerRef.current !== null) {
+                window.clearTimeout(stallRecoveryTimerRef.current);
+                stallRecoveryTimerRef.current = null;
+              }
+              setIsBuffering(false);
+              setHasFreezeFrame(false);
+              const v = videoRef.current;
+              if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+                setVideoDims({ width: v.videoWidth, height: v.videoHeight });
+              }
+            }}
+            onCanPlay={() => {
+              if (bufferingIndicatorTimerRef.current !== null) {
+                window.clearTimeout(bufferingIndicatorTimerRef.current);
+                bufferingIndicatorTimerRef.current = null;
+              }
+              setIsBuffering(false);
+            }}
+            onWaiting={() => {
+              if (bufferingIndicatorTimerRef.current !== null) {
+                window.clearTimeout(bufferingIndicatorTimerRef.current);
+              }
+              bufferingIndicatorTimerRef.current = window.setTimeout(() => {
+                setIsBuffering(true);
+                bufferingIndicatorTimerRef.current = null;
+              }, 450);
+
+              if (stallRecoveryTimerRef.current !== null) {
+                window.clearTimeout(stallRecoveryTimerRef.current);
+              }
+              stallRecoveryTimerRef.current = window.setTimeout(() => {
+                stallRecoveryTimerRef.current = null;
+                const v = videoRef.current;
+                if (!v || v.paused || v.readyState >= 3) return;
+                try {
+                  const cur = v.currentTime;
+                  for (let i = 0; i < v.buffered.length; i++) {
+                    const start = v.buffered.start(i);
+                    const end = v.buffered.end(i);
+                    if (start > cur && start - cur <= 4 && end - start > 0.25) {
+                      v.currentTime = start + 0.05;
+                      v.play().catch(() => {});
+                      break;
+                    }
+                    if (cur >= start && cur < end - 0.5) {
+                      v.currentTime = Math.min(end - 0.15, cur + 0.25);
+                      v.play().catch(() => {});
+                      break;
+                    }
+                  }
+                } catch {
+                  // ignore MSE seek nudge errors
+                }
+              }, 1800);
+            }}
+            onStalled={() => {
+              const v = videoRef.current;
+              if (!v || v.paused) return;
+              if (stallRecoveryTimerRef.current === null) {
+                stallRecoveryTimerRef.current = window.setTimeout(() => {
+                  stallRecoveryTimerRef.current = null;
+                  const el = videoRef.current;
+                  if (!el || el.paused) return;
+                  try {
+                    if (el.buffered.length > 0) {
+                      const lastEnd = el.buffered.end(el.buffered.length - 1);
+                      if (lastEnd > el.currentTime + 0.35) {
+                        el.currentTime = Math.min(lastEnd - 0.15, el.currentTime + 0.3);
+                      }
+                    }
+                    el.play().catch(() => {});
+                  } catch {
+                    // ignore
+                  }
+                }, 1500);
+              }
+            }}
             onPause={() => setIsPlaying(false)}
             onEnded={() => setIsPlaying(false)}
             onTimeUpdate={(e) => {
@@ -1289,6 +2117,15 @@ export function VideoPlayer({
               const v = e.currentTarget;
               const d = v.duration;
               setDuration(Number.isFinite(d) && d > 0 ? d : 0);
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setVideoDims({ width: v.videoWidth, height: v.videoHeight });
+              }
+            }}
+            onResize={(e) => {
+              const v = e.currentTarget;
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setVideoDims({ width: v.videoWidth, height: v.videoHeight });
+              }
             }}
             onDurationChange={(e) => {
               const d = e.currentTarget.duration;
@@ -1296,13 +2133,45 @@ export function VideoPlayer({
             }}
           />
 
-          {(isBuffering || loadingEpisodes) && !errorMsg && (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/50 pointer-events-none">
-              <div className="flex items-center gap-2.5 px-4 py-2 bg-slate-900/90 border border-slate-700 rounded-lg text-sm text-slate-200">
-                <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
-                {loadingEpisodes ? 'Učitavanje epizoda...' : 'Učitavanje toka...'}
-              </div>
+          <canvas
+            ref={canvasRef}
+            aria-hidden="true"
+            className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-150 ${
+              upscalerDrawing && activeUpscaleMode !== 'off'
+                ? 'opacity-100'
+                : 'opacity-0'
+            }`}
+          />
+
+          <canvas
+            ref={freezeCanvasRef}
+            aria-hidden="true"
+            className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-200 z-[5] ${
+              hasFreezeFrame && !errorMsg ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+
+          {upscaleToast && (
+            <div className="absolute top-3 right-3 z-20 pointer-events-none px-3 py-1.5 rounded-lg bg-black/85 border border-slate-700/80 text-xs font-medium text-slate-100 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+              <span>Slika: {upscaleToast}</span>
             </div>
+          )}
+
+          {(isBuffering || loadingEpisodes) && !errorMsg && (
+            hasFreezeFrame && !loadingEpisodes ? (
+              <div className="absolute top-3 left-3 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 bg-black/75 backdrop-blur-md border border-white/15 rounded-lg text-xs font-medium text-slate-100">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-400 shrink-0" />
+                <span>Učitavanje kanala...</span>
+              </div>
+            ) : (
+              <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/45 pointer-events-none">
+                <div className="flex items-center gap-2.5 px-4 py-2 bg-slate-900/90 backdrop-blur-md border border-slate-700 rounded-lg text-sm text-slate-200">
+                  <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
+                  {loadingEpisodes ? 'Učitavanje epizoda...' : 'Učitavanje toka...'}
+                </div>
+              </div>
+            )
           )}
 
           {holdSeekPreview && !errorMsg && (
@@ -1317,7 +2186,7 @@ export function VideoPlayer({
 
           {errorMsg && (
             <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0B0F17]/92 p-4 sm:p-6">
-              <div className="max-w-lg text-center space-y-3">
+              <div className="max-w-xl text-center space-y-3">
                 <p className="text-sm font-medium text-red-400">{errorMsg}</p>
                 {errorDetail && (
                   <p className="text-xs text-slate-400 leading-relaxed">{errorDetail}</p>
@@ -1325,25 +2194,49 @@ export function VideoPlayer({
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => {
-                      setTranscodeFailed(false);
-                      setAutoTranscodeActive(true);
-                      setUserAllCodecs(true);
-                      setRetryNonce((n) => n + 1);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border bg-emerald-600/20 border-emerald-500/60 text-emerald-200 hover:bg-emerald-600/30 transition-colors whitespace-nowrap shrink-0"
+                    onClick={() => selectPlayerEngine('ffmpeg')}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      playerEngine === 'ffmpeg'
+                        ? 'bg-emerald-600/35 border-emerald-400 text-emerald-100'
+                        : 'bg-emerald-600/20 border-emerald-500/60 text-emerald-200 hover:bg-emerald-600/30'
+                    }`}
+                  >
+                    <Cpu className="w-3.5 h-3.5" />
+                    FFmpeg (Svi kodeci)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectPlayerEngine('auto')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      playerEngine === 'auto'
+                        ? 'bg-blue-600/30 border-blue-400 text-blue-100'
+                        : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
+                    }`}
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    Pokušaj ponovno
+                    Auto (hls.js / mpegts)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectPlayerEngine('shaka')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      playerEngine === 'shaka'
+                        ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100'
+                        : 'bg-slate-900 border-slate-700 text-slate-200 hover:bg-slate-800'
+                    }`}
+                  >
+                    Shaka Player
                   </button>
                   <button
                     type="button"
                     onClick={() => {
+                      transcodeFailedRef.current = false;
                       setTranscodeFailed(false);
                       setAutoTranscodeActive(false);
                       setUserAllCodecs(false);
                       setFormatOverride('m3u8');
-                      setRetryNonce((n) => n + 1);
+                      if (playerEngine !== 'auto') selectPlayerEngine('auto');
+                      else setRetryNonce((n) => n + 1);
                     }}
                     className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                       (formatOverride || resolvedFormat) === 'm3u8'
@@ -1356,11 +2249,13 @@ export function VideoPlayer({
                   <button
                     type="button"
                     onClick={() => {
+                      transcodeFailedRef.current = false;
                       setTranscodeFailed(false);
                       setAutoTranscodeActive(false);
                       setUserAllCodecs(false);
                       setFormatOverride('ts');
-                      setRetryNonce((n) => n + 1);
+                      if (playerEngine !== 'auto') selectPlayerEngine('auto');
+                      else setRetryNonce((n) => n + 1);
                     }}
                     className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                       (formatOverride || resolvedFormat) === 'ts'
@@ -1404,10 +2299,12 @@ export function VideoPlayer({
 
           {/* Clean OSD bar: channel picon + name + full-width current EPG with start/end times */}
           <div
-            className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-5 pt-10 pb-3 sm:pb-4 flex flex-col gap-2.5 transition-opacity duration-200 ${
+            className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-5 pt-10 pb-3 sm:pb-4 flex flex-col gap-2.5 transition-opacity duration-300 ${
               showControlsOverlay
                 ? 'opacity-100 pointer-events-auto'
-                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto'
+                : isFullscreen
+                  ? 'opacity-0 pointer-events-none'
+                  : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto'
             }`}
           >
             {seriesEpisodes.length > 0 && (
@@ -1421,6 +2318,7 @@ export function VideoPlayer({
                       onClick={() => {
                         setSelectedEpisodeId(ep.id);
                         setEffectiveUrlOverride(ep.url);
+                        transcodeFailedRef.current = false;
                         setTranscodeFailed(false);
                         setAutoTranscodeActive(false);
                         setTranscodeOffsetSec(0);
@@ -1488,17 +2386,31 @@ export function VideoPlayer({
                 )}
               </div>
 
-              {/* Channel Name + Full-Width Current EPG with Start & End Times */}
+              {/* Channel Name + Number + Resolution + Current Show + Next Show + Full-Width EPG */}
               <div className="flex-1 min-w-0 space-y-1">
-                <h2 className="text-sm sm:text-base font-semibold text-white truncate">
-                  {channel.name}
-                </h2>
+                <div className="flex items-baseline gap-2.5 min-w-0">
+                  {typeof channelNumber === 'number' && channelNumber > 0 && (
+                    <span className="font-mono text-xs sm:text-sm font-semibold text-blue-300 tabular-nums shrink-0">
+                      {String(channelNumber).padStart(3, '0')}
+                    </span>
+                  )}
+                  <h2 className="text-sm sm:text-base font-bold text-white truncate min-w-0">
+                    {channel.name}
+                  </h2>
+                  {videoDims && formatResolutionBadge(videoDims.width, videoDims.height) && (
+                    <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums shrink-0 whitespace-nowrap">
+                      · {formatResolutionBadge(videoDims.width, videoDims.height)}
+                    </span>
+                  )}
+                </div>
 
                 {contentType === 'live' && currentProgram ? (
                   <div className="space-y-1 w-full">
-                    <div className="flex items-center justify-between gap-3 text-xs sm:text-sm text-slate-200 min-w-0">
-                      <span className="truncate font-medium">{currentProgram.title}</span>
-                      <span className="font-mono text-xs text-slate-100 tabular-nums shrink-0">
+                    <div className="flex items-center justify-between gap-3 text-xs sm:text-sm text-slate-100 min-w-0">
+                      <span className="truncate font-medium">
+                        Trenutna emisija: {currentProgram.title}
+                      </span>
+                      <span className="font-mono text-xs text-slate-200 tabular-nums shrink-0">
                         {formatTime(currentProgram.startMs)} – {formatTime(currentProgram.stopMs)}
                       </span>
                     </div>
@@ -1508,14 +2420,38 @@ export function VideoPlayer({
                         style={{ width: `${epgProgressPct}%` }}
                       />
                     </div>
+                    {nextProgram && (
+                      <div className="text-[11px] sm:text-xs text-slate-300 truncate tabular-nums">
+                        <span className="text-slate-400">Slijedi u {formatTime(nextProgram.startMs)} · </span>
+                        <span className="text-slate-100 font-medium">{nextProgram.title}</span>
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <p className="text-xs text-slate-300 truncate">{channel.group}</p>
+                  <p className="text-xs text-slate-300 truncate">
+                    {contentType === 'live' ? `${channel.group} · Trenutna emisija nije u EPG-u` : channel.group}
+                  </p>
                 )}
               </div>
 
               {/* Minimal Playback & Fullscreen Controls */}
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                {isFullscreen && quickChannels.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => (quickDrawerOpen ? setQuickDrawerOpen(false) : openQuickDrawer())}
+                    title="Brzi popis kanala (tipka L ili strelica lijevo)"
+                    aria-label="Brzi popis kanala"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-2 min-h-[40px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      quickDrawerOpen
+                        ? 'bg-blue-600/35 border-blue-400 text-white'
+                        : 'bg-slate-900/85 hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <List className="w-4 h-4 shrink-0" />
+                    <span className="hidden sm:inline">Kanali</span>
+                  </button>
+                )}
                 {(contentType === 'vod' || contentType === 'series') && (
                   <button
                     type="button"
@@ -1576,6 +2512,38 @@ export function VideoPlayer({
                 )}
                 <button
                   type="button"
+                  onClick={cyclePlayerEngine}
+                  title={`Player engine: ${PLAYER_ENGINE_META[playerEngine].label}`}
+                  aria-label={`Player: ${PLAYER_ENGINE_META[playerEngine].shortLabel}`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-2 min-h-[40px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    playerEngine !== 'auto'
+                      ? 'bg-emerald-600/25 hover:bg-emerald-600/35 border-emerald-500/70 text-emerald-200'
+                      : 'bg-slate-900/85 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Cpu className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">
+                    {PLAYER_ENGINE_META[playerEngine].shortLabel}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={cycleUpscaleMode}
+                  title={`Poboljšanje slike: ${UPSCALE_MODE_META[activeUpscaleMode].label}`}
+                  aria-label={`Poboljšanje slike: ${UPSCALE_MODE_META[activeUpscaleMode].shortLabel}`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-2 min-h-[40px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    activeUpscaleMode !== 'off'
+                      ? 'bg-blue-600/25 hover:bg-blue-600/35 border-blue-500/70 text-blue-200'
+                      : 'bg-slate-900/85 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">
+                    {UPSCALE_MODE_META[activeUpscaleMode].shortLabel}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={toggleMute}
                   aria-label={isMuted ? 'Uključi zvuk' : 'Isključi zvuk'}
                   className="p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg bg-slate-900/85 hover:bg-slate-800 border border-slate-700 text-white transition-colors"
@@ -1597,6 +2565,87 @@ export function VideoPlayer({
               </div>
             </div>
           </div>
+
+          {/* Fullscreen Quick Channel Drawer Overlay (L or ArrowLeft) */}
+          {isFullscreen && quickDrawerOpen && quickChannels.length > 0 && (
+            <div
+              ref={quickDrawerRef}
+              tabIndex={0}
+              role="dialog"
+              aria-label="Brzi popis kanala u cijelom zaslonu"
+              className="absolute inset-y-0 left-0 z-30 w-80 sm:w-96 max-w-[85vw] bg-[#070B12]/90 backdrop-blur-md border-r border-white/15 flex flex-col outline-none"
+            >
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white truncate">Brzi popis kanala</div>
+                  <div className="text-[11px] text-slate-400">
+                    ▲ ▼ odabir · Enter gledaj · L / Esc zatvori
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickDrawerOpen(false)}
+                  aria-label="Zatvori brzi popis kanala"
+                  className="p-2 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-white/15 text-slate-200 transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-white/10">
+                {quickChannels.map((item, idx) => {
+                  const isActiveCh = channel?.id === item.channel.id;
+                  const isHighlighted = quickDrawerFocusIdx === idx;
+                  return (
+                    <button
+                      key={item.channel.id}
+                      type="button"
+                      onClick={() => {
+                        setQuickDrawerFocusIdx(idx);
+                        onSelectQuickChannel?.(item.channel);
+                        triggerOsd(FULLSCREEN_OSD_MS);
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left transition-colors flex flex-col gap-1.5 ${
+                        isActiveCh
+                          ? 'bg-blue-600/30 text-white'
+                          : isHighlighted
+                            ? 'bg-white/10 text-white'
+                            : 'hover:bg-white/5 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-xs text-blue-300 tabular-nums shrink-0">
+                            {String(item.channelNumber).padStart(3, '0')}
+                          </span>
+                          <span className="text-xs sm:text-sm font-medium truncate">
+                            {item.channel.name}
+                          </span>
+                        </div>
+                        {item.isFavorite && (
+                          <Star className="w-3.5 h-3.5 text-amber-400 fill-current shrink-0" />
+                        )}
+                      </div>
+                      {item.currentTitle && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] text-slate-300 truncate">
+                            {item.currentTitle}
+                          </div>
+                          {typeof item.progressPct === 'number' && item.progressPct > 0 && (
+                            <div className="w-full h-0.5 rounded-full bg-white/15 overflow-hidden">
+                              <div
+                                className="h-full bg-[var(--sv-accent)]"
+                                style={{ width: `${item.progressPct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Full EPG Description & Upcoming Shows Overlay on Main Screen */}
           {epgDetailsOpen && channel && (() => {

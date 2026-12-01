@@ -6,6 +6,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Star,
   Trash2,
   Tv,
@@ -18,6 +19,13 @@ import {
   selectBestEpgForChannel,
 } from '../utils/epgMatcher';
 
+interface SmartEpgSummary {
+  matchedChannels: number;
+  totalChannels: number;
+  programCount: number;
+  sourcesSucceeded: number;
+}
+
 interface EpgGuideViewProps {
   channels: Channel[];
   epgPrograms: EpgProgram[];
@@ -25,6 +33,7 @@ interface EpgGuideViewProps {
   defaultEpgUrl: string;
   isLoadingEpg: boolean;
   onAddEpgUrl: (url: string, name?: string) => Promise<void>;
+  onRunSmartEpg: () => Promise<SmartEpgSummary | null>;
   onRefreshEpgSource: (epgSourceId: string) => Promise<void>;
   onRefreshAllEpgSources: () => Promise<void>;
   onToggleEpgSource: (epgSourceId: string) => void;
@@ -48,6 +57,7 @@ export function EpgGuideView({
   defaultEpgUrl,
   isLoadingEpg,
   onAddEpgUrl,
+  onRunSmartEpg,
   onRefreshEpgSource,
   onRefreshAllEpgSources,
   onToggleEpgSource,
@@ -62,6 +72,7 @@ export function EpgGuideView({
   const [visibleChannels, setVisibleChannels] = useState(50);
   const [selectedProgram, setSelectedProgram] = useState<EpgProgram | null>(null);
   const [epgError, setEpgError] = useState<string | null>(null);
+  const [smartEpgNotice, setSmartEpgNotice] = useState<string | null>(null);
   const [refreshingSourceId, setRefreshingSourceId] = useState<string | null>(null);
   const [piconStageByKey, setPiconStageByKey] = useState<
     Record<string, 'direct' | 'proxy' | 'none'>
@@ -242,6 +253,32 @@ export function EpgGuideView({
 
             <button
               type="button"
+              disabled={isLoadingEpg || liveChannels.length === 0}
+              onClick={() => {
+                setEpgError(null);
+                setSmartEpgNotice(null);
+                onRunSmartEpg()
+                  .then((summary) => {
+                    if (summary) {
+                      setSmartEpgNotice(
+                        `Pametni Auto-EPG: upareno ${summary.matchedChannels}/${summary.totalChannels} kanala (${summary.programCount} emisija iz ${summary.sourcesSucceeded} izvora).`,
+                      );
+                    }
+                  })
+                  .catch((err) =>
+                    setEpgError(
+                      err instanceof Error ? err.message : 'Pametni Auto-EPG nije uspio.',
+                    ),
+                  );
+              }}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${isLoadingEpg ? 'animate-pulse' : ''}`} />
+              Pametni Auto-EPG
+            </button>
+
+            <button
+              type="button"
               disabled={isLoadingEpg || (epgSources.length === 0 && !defaultEpgUrl)}
               onClick={() => {
                 setEpgError(null);
@@ -258,6 +295,12 @@ export function EpgGuideView({
             </button>
           </div>
         </div>
+
+        {smartEpgNotice && (
+          <div className="px-3.5 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-700 dark:text-emerald-300">
+            {smartEpgNotice}
+          </div>
+        )}
 
         {/* Add additional EPG source form */}
         <form onSubmit={handleAddUrl} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -316,6 +359,9 @@ export function EpgGuideView({
                       )}
                       {src.kind === 'playlist_primary' && !src.isPrimary && (
                         <span className="text-[11px] sv-text-muted">· EPG s liste</span>
+                      )}
+                      {src.kind === 'smart_auto' && !src.isPrimary && (
+                        <span className="text-[11px] text-emerald-600 dark:text-emerald-400">· Pametni indeks</span>
                       )}
                       {src.kind === 'file' && (
                         <span className="text-[11px] sv-text-muted">· Lokalna datoteka</span>
@@ -379,14 +425,18 @@ export function EpgGuideView({
                       <span>{src.enabled ? 'Omogućen' : 'Onemogućen'}</span>
                     </button>
 
-                    {src.url && (
+                    {(src.url || src.kind === 'smart_auto') && (
                       <button
                         type="button"
                         disabled={isLoadingEpg}
                         onClick={() => {
                           setEpgError(null);
                           setRefreshingSourceId(src.id);
-                          onRefreshEpgSource(src.id)
+                          const task =
+                            src.kind === 'smart_auto'
+                              ? onRunSmartEpg().then(() => undefined)
+                              : onRefreshEpgSource(src.id);
+                          task
                             .catch((err) =>
                               setEpgError(
                                 err instanceof Error

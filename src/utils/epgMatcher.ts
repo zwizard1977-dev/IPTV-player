@@ -1,5 +1,64 @@
 import type { Channel, EpgProgram, EpgSource } from '../types/iptv';
 
+const CLIENT_EPG_SYNONYMS: Record<string, string> = {
+  htv1: 'hrt1',
+  hrt1hr: 'hrt1',
+  htv2: 'hrt2',
+  hrt2hr: 'hrt2',
+  htv3: 'hrt3',
+  hrt3hr: 'hrt3',
+  htv4: 'hrt4',
+  hrt4hr: 'hrt4',
+  rtlhr: 'rtl',
+  rtl2hr: 'rtl2',
+  rtlkockicahr: 'rtlkockica',
+  novahr: 'novatv',
+  domahr: 'domatv',
+  novasrs: 'novas',
+  novabhba: 'novabh',
+  n1: 'n1ba',
+  n1bih: 'n1ba',
+  n1cro: 'n1hr',
+  n1srb: 'n1rs',
+  prvasrpskatv: 'prva',
+  prvatv: 'prva',
+  prvars: 'prva',
+  hbo: 'hbo1',
+  hbohr: 'hbo1',
+  hbocomedy: 'hbo2',
+  cinemax: 'cinemax1',
+  cinestar: 'cinestartv1',
+  cinestartv: 'cinestartv1',
+  fox: 'star',
+  foxtv: 'star',
+  foxlife: 'starlife',
+  foxcrime: 'starcrime',
+  foxmovies: 'starmovies',
+  universal: 'diva',
+  universalchannel: 'diva',
+  tv1000balkan: 'viasatkinobalkan',
+  tv1000: 'viasatkinobalkan',
+  discoveryeurope: 'discoverychannel',
+  discovery: 'discoverychannel',
+  nationalgeographicwild: 'natgeowild',
+  sportklub1: 'sportklub1hr',
+  sk1hr: 'sportklub1hr',
+  sk1: 'sportklub1hr',
+  sportklub2: 'sportklub2hr',
+  sk2hr: 'sportklub2hr',
+  sk2: 'sportklub2hr',
+  sportklub3: 'sportklub3hr',
+  sk3hr: 'sportklub3hr',
+  sk3: 'sportklub3hr',
+  arenasport1: 'arenasport1hr',
+  arenasport2: 'arenasport2hr',
+  arenasport3: 'arenasport3hr',
+  arenasport4: 'arenasport4hr',
+  arenasport5: 'arenasport5hr',
+  arenasport6: 'arenasport6hr',
+  eurosport: 'eurosport1',
+};
+
 export function normalizeChannelMatchKey(raw: string, stripCountry = false): string {
   if (!raw) return '';
   let text = raw
@@ -10,26 +69,34 @@ export function normalizeChannelMatchKey(raw: string, stripCountry = false): str
     .toLowerCase();
 
   // Strip common XMLTV TLD suffixes like .hr, .rs, .ba, .tv, .com
-  text = text.replace(/\.(hr|rs|srb|ba|bih|si|slo|mk|me|tv|com|net|org|eu|info)$/i, '');
+  text = text.replace(/\.(hr|rs|srb|ba|bih|si|slo|mk|me|de|at|ch|fr|it|uk|nl|be|cz|sk|pl|al|tv|com|net|org|eu|info)$/i, '');
   // Strip bracketed tags [HEVC], (FHD), etc.
   text = text.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
   // Strip leading country/bouquet prefixes like "HR:", "HR |", "EX-YU -", "VIP |"
   text = text.replace(
-    /^(?:hr|cro|hrvatska|srb|rs|bih|ba|slo|si|mk|mne|ex-yu|exyu|yu|eu|de|uk|us|it|vip|fhd|hd|uhd|4k)\s*[:|\-]+\s*/i,
+    /^(?:hr|cro|hrvatska|srb|rs|bih|ba|slo|si|mk|mne|ex-yu|exyu|yu|eu|de|uk|us|it|fr|at|ch|nl|be|cz|sk|pl|al|vip|fhd|hd|uhd|4k)\s*[:|\-]+\s*/i,
     '',
   );
   // Strip glued quality suffixes on digits/names like "HRT1HD" -> "HRT1", "Arena1FHD" -> "Arena1"
   text = text.replace(/(\d)(?:f?hd|uhd|4k|8k|sd|hevc)\b/gi, '$1');
   // Strip quality/codec tokens
   text = text.replace(
-    /\b(?:hd|fhd|uhd|4k|8k|sd|hevc|h265|h264|vip|raw|50fps|60fps|backup|alt)\b/gi,
+    /\b(?:hd|fhd|uhd|4k|8k|sd|hevc|h265|h264|x264|x265|vip|raw|50fps|60fps|backup|bkp|alt)\b/gi,
     ' ',
   );
   if (stripCountry) {
-    text = text.replace(/\b(?:hr|cro|srb|rs|bih|ba|slo|si|mk|mne)\b/gi, ' ');
+    text = text.replace(/\b(?:hr|cro|srb|rs|bih|ba|slo|si|mk|mne|de|at|ch|uk|it|fr)\b/gi, ' ');
   }
 
-  return text.replace(/[^a-z0-9]+/g, '');
+  let compact = text.replace(/[^a-z0-9]+/g, '');
+  if (/^htv\d+$/.test(compact)) {
+    compact = `hrt${compact.slice(3)}`;
+  } else if (/^sk\d+$/.test(compact)) {
+    compact = `sportklub${compact.slice(2)}`;
+  } else if (/^as\d+$/.test(compact)) {
+    compact = `arenasport${compact.slice(2)}`;
+  }
+  return CLIENT_EPG_SYNONYMS[compact] || compact;
 }
 
 export interface EpgIndex {
@@ -131,6 +198,20 @@ export function buildEpgIndex(programs: EpgProgram[], epgSources: EpgSource[]): 
       }
     }
   }
+
+  const sortBuckets = (outer: Map<string, Map<string, EpgProgram[]>>) => {
+    outer.forEach((inner) => {
+      inner.forEach((list) => {
+        if (list.length > 1) {
+          list.sort((a, b) => a.startMs - b.startMs);
+        }
+      });
+    });
+  };
+  sortBuckets(byChannelIdLower);
+  sortBuckets(byChannelNameLower);
+  sortBuckets(byNormStrict);
+  sortBuckets(byNormLoose);
 
   return {
     byChannelIdLower,
@@ -322,7 +403,7 @@ export function selectBestEpgForChannel(
   candidates.forEach((bucket, srcId) => {
     const srcMeta = index.sourceMetaById.get(srcId);
     const isPrimary = Boolean(srcMeta?.isPrimary);
-    const sorted = bucket.programs.slice().sort((a, b) => a.startMs - b.startMs);
+    const sorted = bucket.programs;
 
     const current = sorted.find((p) => nowMs >= p.startMs && nowMs < p.stopMs) || null;
     const next = sorted.find((p) => p.startMs >= (current ? current.stopMs : nowMs)) || null;

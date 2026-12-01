@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createServer as createViteServer } from 'vite';
+import { runSmartEpg, type SmartEpgChannelInput } from './src/server/smartEpg.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +41,9 @@ function isPrivateIp(ip: string): boolean {
   }
   return true;
 }
+
+const DNS_CACHE_TTL_MS = 60_000;
+const dnsCache = new Map<string, { expiresAt: number }>();
 
 async function assertSafeExternalUrl(rawUrl: string, allowRtsp = false): Promise<URL> {
   let parsed: URL;
@@ -78,6 +82,11 @@ async function assertSafeExternalUrl(rawUrl: string, allowRtsp = false): Promise
     return parsed;
   }
 
+  const cachedDns = dnsCache.get(host);
+  if (cachedDns && cachedDns.expiresAt > Date.now()) {
+    return parsed;
+  }
+
   const records = await dns.lookup(host, { all: true });
   if (!records || records.length === 0) {
     throw new Error('Domena nije pronađena putem DNS-a.');
@@ -87,6 +96,8 @@ async function assertSafeExternalUrl(rawUrl: string, allowRtsp = false): Promise
       throw new Error('Ciljana domena pokazuje na privatnu IP adresu.');
     }
   }
+  if (dnsCache.size > 500) dnsCache.clear();
+  dnsCache.set(host, { expiresAt: Date.now() + DNS_CACHE_TTL_MS });
   return parsed;
 }
 
@@ -1081,8 +1092,8 @@ async function startServer() {
         return;
       }
       const cleanMac = macAddress.trim().toUpperCase();
-      if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(cleanMac)) {
-        res.status(400).json({ error: 'Neispravan format MAC adrese (npr. 00:1A:79:XX:XX:XX).' });
+      if (!/^([0-9A-Z]{2}:){5}[0-9A-Z]{2}$/.test(cleanMac)) {
+        res.status(400).json({ error: 'Neispravan format MAC adrese (npr. ZW:IZ:A1:XX:XX:XX).' });
         return;
       }
 
@@ -1170,9 +1181,67 @@ async function startServer() {
         name: string;
         cmd: string;
         logo?: string;
-        tv_genre_id?: string;
+        tv_genre_id?: string | number;
+        genre_id?: string | number;
+        category_id?: string | number;
+        genre_name?: string;
+        category_name?: string;
         xmltv_id?: string;
+        _resolvedGenreTitle?: string;
       };
+
+      type StalkerCatRaw = { id?: string | number; title?: string; name?: string };
+      const genreMap = new Map<string, string>();
+      const genreList: Array<{ id: string; title: string }> = [];
+      if (genresRes && genresRes.ok) {
+        const gJson =
+          (
+            await parseStalkerJson<{
+              js?:
+                | StalkerCatRaw[]
+                | { data?: StalkerCatRaw[] }
+                | Record<string, StalkerCatRaw>;
+            }>(genresRes)
+          ).data || {};
+        const gArr: StalkerCatRaw[] = Array.isArray(gJson.js)
+          ? gJson.js
+          : gJson.js && typeof gJson.js === 'object' && Array.isArray((gJson.js as { data?: StalkerCatRaw[] }).data)
+            ? (gJson.js as { data: StalkerCatRaw[] }).data
+            : gJson.js && typeof gJson.js === 'object'
+              ? Object.values(gJson.js as Record<string, StalkerCatRaw>).filter(
+                  (v): v is StalkerCatRaw => Boolean(v && typeof v === 'object'),
+                )
+              : [];
+        for (const g of gArr) {
+          const gid = String(g.id ?? '').trim();
+          const gtitle = String(g.title || g.name || '').trim();
+          if (!gid || !gtitle) continue;
+          genreMap.set(gid, gtitle);
+          if (gid !== '*' && gid.toLowerCase() !== 'all') {
+            genreList.push({ id: gid, title: gtitle });
+          }
+        }
+      }
+
+      const vodCatMap = new Map<string, string>();
+      if (vodCatsRes && vodCatsRes.ok) {
+        const vcJson =
+          (
+            await parseStalkerJson<{
+              js?: StalkerCatRaw[] | { data?: StalkerCatRaw[] };
+            }>(vodCatsRes)
+          ).data || {};
+        const vcArr = Array.isArray(vcJson.js)
+          ? vcJson.js
+          : Array.isArray(vcJson.js?.data)
+            ? vcJson.js.data
+            : [];
+        for (const c of vcArr) {
+          const cid = String(c.id ?? '').trim();
+          const ctitle = String(c.title || c.name || '').trim();
+          if (cid && ctitle) vodCatMap.set(cid, ctitle);
+        }
+      }
 
       let rawData: StalkerChannelRaw[] = [];
       if (listRes && listRes.ok) {
@@ -1186,20 +1255,121 @@ async function startServer() {
         }
       }
 
-      if (rawData.length === 0) {
-        const orderedUrl = `${endpoint}?type=itv&action=get_ordered_list&p=1&JsHttpRequest=1-xml`;
-        const orderedRes = await safeFetch(orderedUrl, { headers: authHeaders }, 3, 10000).catch(
-          () => null,
-        );
-        if (orderedRes && orderedRes.ok) {
-          const parsedOrdered = await parseStalkerJson<{
-            js?: StalkerChannelRaw[] | { data?: StalkerChannelRaw[] };
-          }>(orderedRes);
-          if (Array.isArray(parsedOrdered.data?.js)) {
-            rawData = parsedOrdered.data.js;
-          } else if (parsedOrdered.data?.js && Array.isArray(parsedOrdered.data.js.data)) {
-            rawData = parsedOrdered.data.js.data;
+      const distinctRawGenres = new Set(
+        rawData
+          .map((it) => String(it.tv_genre_id ?? it.genre_id ?? it.category_id ?? '').trim())
+          .filter(Boolean),
+      );
+      const shouldFetchByGenre =
+        rawData.length === 0 ||
+        (genreList.length > 1 && (rawData.length <= 50 || distinctRawGenres.size <= 1));
+
+      // If get_all_channels returned empty, a single page, or only the first group while multiple genres exist,
+      // fetch across all genres / pages using get_ordered_list so every group is loaded.
+      if (shouldFetchByGenre) {
+        const collected: StalkerChannelRaw[] = [];
+        const seenKeys = new Set<string>();
+        const pushChannel = (item: StalkerChannelRaw, genreTitle?: string) => {
+          const key = `${String(item.id ?? '')}::${String(item.cmd ?? item.name ?? '')}`;
+          if (seenKeys.has(key)) return;
+          seenKeys.add(key);
+          collected.push(
+            genreTitle && !item._resolvedGenreTitle
+              ? { ...item, _resolvedGenreTitle: genreTitle }
+              : item,
+          );
+        };
+        for (const existing of rawData) {
+          pushChannel(existing);
+        }
+
+        const fetchOrderedPage = async (genreId: string, page: number) => {
+          const url = `${endpoint}?type=itv&action=get_ordered_list&genre=${encodeURIComponent(genreId)}&force_ch_link_check=&fav=0&sortby=number&p=${page}&JsHttpRequest=1-xml`;
+          const r = await safeFetch(url, { headers: authHeaders }, 3, 7000).catch(() => null);
+          if (!r || !r.ok) return null;
+          const parsed = await parseStalkerJson<{
+            js?:
+              | StalkerChannelRaw[]
+              | {
+                  data?: StalkerChannelRaw[];
+                  total_items?: number | string;
+                  max_page_items?: number | string;
+                };
+          }>(r);
+          if (!parsed.data?.js) return null;
+          if (Array.isArray(parsed.data.js)) {
+            return { items: parsed.data.js, totalItems: parsed.data.js.length, pageSize: parsed.data.js.length };
           }
+          const items = Array.isArray(parsed.data.js.data) ? parsed.data.js.data : [];
+          return {
+            items,
+            totalItems: Number(parsed.data.js.total_items) || items.length,
+            pageSize: Number(parsed.data.js.max_page_items) || items.length || 14,
+          };
+        };
+
+        const deadlineMs = Date.now() + 18000;
+        if (genreList.length > 0) {
+          const genresToFetch = genreList.slice(0, 80);
+          for (let i = 0; i < genresToFetch.length && Date.now() < deadlineMs; i += 6) {
+            const batch = genresToFetch.slice(i, i + 6);
+            const firstPages = await Promise.all(
+              batch.map(async (g) => ({ g, page1: await fetchOrderedPage(g.id, 1) })),
+            );
+            const extraTasks: Array<{ g: { id: string; title: string }; page: number }> = [];
+            for (const { g, page1 } of firstPages) {
+              if (!page1) continue;
+              for (const it of page1.items) pushChannel(it, g.title);
+              const totalPages = Math.min(
+                12,
+                Math.ceil(page1.totalItems / Math.max(1, page1.pageSize)),
+              );
+              for (let p = 2; p <= totalPages; p += 1) {
+                extraTasks.push({ g, page: p });
+              }
+            }
+            for (let j = 0; j < extraTasks.length && Date.now() < deadlineMs; j += 6) {
+              const extraBatch = extraTasks.slice(j, j + 6);
+              const resPages = await Promise.all(
+                extraBatch.map(async (t) => ({
+                  g: t.g,
+                  res: await fetchOrderedPage(t.g.id, t.page),
+                })),
+              );
+              for (const { g, res: pageRes } of resPages) {
+                if (!pageRes) continue;
+                for (const it of pageRes.items) pushChannel(it, g.title);
+              }
+            }
+          }
+        }
+
+        if (collected.length === 0) {
+          const p1 = await fetchOrderedPage('*', 1);
+          if (p1) {
+            for (const it of p1.items) pushChannel(it);
+            const totalPages = Math.min(
+              35,
+              Math.ceil(p1.totalItems / Math.max(1, p1.pageSize)),
+            );
+            for (let p = 2; p <= totalPages && Date.now() < deadlineMs; p += 6) {
+              const pagesBatch = Array.from(
+                { length: Math.min(6, totalPages - p + 1) },
+                (_, idx) => p + idx,
+              );
+              const batchRes = await Promise.all(
+                pagesBatch.map((pg) => fetchOrderedPage('*', pg)),
+              );
+              for (const pageRes of batchRes) {
+                if (!pageRes) continue;
+                for (const it of pageRes.items) pushChannel(it);
+              }
+            }
+          }
+        }
+
+        if (collected.length > rawData.length) {
+          rawData = collected;
         }
       }
 
@@ -1251,32 +1421,6 @@ async function startServer() {
         accountStatus: parsedStalkerStatus,
       };
 
-      const genreMap = new Map<string, string>();
-      if (genresRes && genresRes.ok) {
-        const gJson =
-          (
-            await parseStalkerJson<{
-              js?: Array<{ id: string | number; title: string }>;
-            }>(genresRes)
-          ).data || {};
-        for (const g of Array.isArray(gJson.js) ? gJson.js : []) {
-          genreMap.set(String(g.id), g.title);
-        }
-      }
-
-      const vodCatMap = new Map<string, string>();
-      if (vodCatsRes && vodCatsRes.ok) {
-        const vcJson =
-          (
-            await parseStalkerJson<{
-              js?: Array<{ id: string | number; title: string }>;
-            }>(vodCatsRes)
-          ).data || {};
-        for (const c of Array.isArray(vcJson.js) ? vcJson.js : []) {
-          vodCatMap.set(String(c.id), c.title);
-        }
-      }
-
       const sid = sourceId || 'stalker_1';
       let portalOrigin = '';
       try {
@@ -1293,11 +1437,19 @@ async function startServer() {
         return `${portalOrigin}/stalker_portal/misc/logos/320/${trimmed.replace(/^\.\//, '')}`;
       };
 
-      const liveChannels = rawData.slice(0, 1500).map((item, idx) => {
-        const cleanCmd = (item.cmd || '').replace(/^ffmpeg\s+/i, '').trim();
-        const rawGenre = genreMap.get(String(item.tv_genre_id ?? ''));
+      const cleanStalkerCmd = (raw?: string): string =>
+        (raw || '').replace(/^(?:ffmpeg|ffrt\d*|auto)\s+/i, '').trim();
+
+      const liveChannels = rawData.slice(0, 6000).map((item, idx) => {
+        const cleanCmd = cleanStalkerCmd(item.cmd);
+        const genreKey = String(item.tv_genre_id ?? item.genre_id ?? item.category_id ?? '').trim();
+        const rawGenre =
+          item._resolvedGenreTitle ||
+          (genreKey ? genreMap.get(genreKey) : undefined) ||
+          item.genre_name ||
+          item.category_name;
         return {
-          id: `${sid}_st_${item.id ?? idx}`,
+          id: `${sid}_st_${item.id ?? idx}_${idx}`,
           sourceId: sid,
           name: item.name || `Stalker Kanal ${idx + 1}`,
           url: cleanCmd,
@@ -1337,7 +1489,7 @@ async function startServer() {
           ).data || {};
         const rawVod = vodJson.js?.data || [];
         rawVod.slice(0, 500).forEach((item, idx) => {
-          const cleanCmd = (item.cmd || '').replace(/^ffmpeg\s+/i, '').trim();
+          const cleanCmd = cleanStalkerCmd(item.cmd);
           if (!cleanCmd) return;
           const rawCat = vodCatMap.get(String(item.category_id ?? ''));
           const isSer = isSeriesStream(rawCat, cleanCmd, item.name || '');
@@ -1486,7 +1638,52 @@ async function startServer() {
     }
   });
 
-  // Probe upstream stream format and HTTP availability (SSRF-safe)
+  // Smart Auto-EPG: indexes loaded Live TV channels and aggregates 30+ XMLTV & epg.pw sources automatically
+  app.post('/api/iptv/smart-epg', async (req, res) => {
+    try {
+      const { channels, forceRefresh } = (req.body || {}) as {
+        channels?: SmartEpgChannelInput[];
+        forceRefresh?: boolean;
+      };
+      if (!Array.isArray(channels) || channels.length === 0) {
+        res.status(400).json({ error: 'Potreban je popis TV kanala za Pametni EPG.' });
+        return;
+      }
+      const trimmedChannels = channels.slice(0, 6000);
+      const result = await runSmartEpg({
+        channels: trimmedChannels,
+        forceRefresh: Boolean(forceRefresh),
+        fetchText: async (url, timeoutMs) => {
+          const response = await safeFetch(
+            url,
+            {
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                Accept: 'application/xml, text/xml, application/json, application/gzip, */*',
+              },
+            },
+            4,
+            timeoutMs,
+          );
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+          return readTextWithLimit(response);
+        },
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Pametni EPG nije uspio.',
+      });
+    }
+  });
+
+  const probeCache = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
+  const streamRedirectCache = new Map<string, { finalUrl: string; expiresAt: number }>();
+
+  // Probe upstream stream format and HTTP availability (SSRF-safe, cached)
   app.get('/api/iptv/probe-stream', async (req, res) => {
     const rawUrl = req.query.url;
     if (typeof rawUrl !== 'string' || !rawUrl) {
@@ -1494,7 +1691,14 @@ async function startServer() {
       return;
     }
 
-    if (/^rtsps?:\/\//i.test(rawUrl.trim())) {
+    const trimmedUrl = rawUrl.trim();
+    const cachedProbe = probeCache.get(trimmedUrl);
+    if (cachedProbe && cachedProbe.expiresAt > Date.now()) {
+      res.json(cachedProbe.payload);
+      return;
+    }
+
+    if (/^rtsps?:\/\//i.test(trimmedUrl)) {
       try {
         const safeRtsp = await assertSafeExternalUrl(rawUrl, true);
         res.json({
@@ -1518,9 +1722,29 @@ async function startServer() {
     }
 
     try {
-      const { response, finalUrl } = await safeFetchWithMeta(rawUrl, {
-        headers: { 'User-Agent': 'Lavf/60.16.100' },
-      });
+      let fetched = await safeFetchWithMeta(
+        rawUrl,
+        { headers: { 'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20', Connection: 'keep-alive' } },
+        3,
+        5500,
+      );
+      if (fetched.response.status === 403 || fetched.response.status === 406) {
+        fetched.response.body?.cancel().catch(() => {});
+        fetched = await safeFetchWithMeta(
+          rawUrl,
+          { headers: { 'User-Agent': 'Lavf/60.16.100', Connection: 'keep-alive' } },
+          3,
+          5500,
+        );
+      }
+      const { response, finalUrl } = fetched;
+      if (response.ok && finalUrl !== trimmedUrl) {
+        if (streamRedirectCache.size > 200) streamRedirectCache.clear();
+        streamRedirectCache.set(trimmedUrl, {
+          finalUrl,
+          expiresAt: Date.now() + 25_000,
+        });
+      }
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       let detectedFormat = detectFormat(finalUrl);
       let unexpectedTextBody = false;
@@ -1599,14 +1823,23 @@ async function startServer() {
         return;
       }
 
-      res.json({
+      const probePayload = {
         ok: response.ok,
         status: response.status,
         contentType,
         format: detectedFormat,
         isMpegTsVerified,
         finalUrl,
-      });
+      };
+      if (response.ok) {
+        if (probeCache.size > 300) probeCache.clear();
+        probeCache.set(trimmedUrl, { payload: probePayload, expiresAt: Date.now() + 45_000 });
+      } else if (response.status === 429) {
+        // Briefly cache 429 responses so channel switches/fallback checks don't multiply rate limits
+        if (probeCache.size > 300) probeCache.clear();
+        probeCache.set(trimmedUrl, { payload: probePayload, expiresAt: Date.now() + 8_000 });
+      }
+      res.json(probePayload);
     } catch (err) {
       res.status(502).json({
         ok: false,
@@ -1618,6 +1851,8 @@ async function startServer() {
     }
   });
 
+  const m3u8ProxyCache = new Map<string, { body: string; expiresAt: number }>();
+
   // Safe SSRF-checked streaming proxy for HLS (.m3u8) and TS/MP4/MKV streams
   app.get('/api/iptv/stream-proxy', async (req, res) => {
     const rawUrl = req.query.url;
@@ -1626,17 +1861,107 @@ async function startServer() {
       return;
     }
 
+    const trimmedRawUrl = rawUrl.trim();
+    const cachedPlaylist = m3u8ProxyCache.get(trimmedRawUrl);
+    if (cachedPlaylist && cachedPlaylist.expiresAt > Date.now() && !req.headers.range) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(cachedPlaylist.body);
+      return;
+    }
+
     try {
       const forwardHeaders: Record<string, string> = {
-        'User-Agent': 'Lavf/60.16.100',
+        'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
+        Accept: '*/*',
+        Connection: 'keep-alive',
       };
       if (typeof req.headers.range === 'string') {
         forwardHeaders.Range = req.headers.range;
       }
 
-      const { response: upstream, finalUrl } = await safeFetchWithMeta(rawUrl, {
+      const cachedRedir = streamRedirectCache.get(trimmedRawUrl);
+      const initialFetchUrl =
+        cachedRedir && cachedRedir.expiresAt > Date.now() && !req.headers.range
+          ? cachedRedir.finalUrl
+          : trimmedRawUrl;
+
+      let fetched = await safeFetchWithMeta(initialFetchUrl, {
         headers: forwardHeaders,
       });
+
+      // If a cached redirect target expired/errored, fall back to the original URL once
+      if (
+        initialFetchUrl !== trimmedRawUrl &&
+        (fetched.response.status === 401 ||
+          fetched.response.status === 403 ||
+          fetched.response.status === 404 ||
+          fetched.response.status === 410)
+      ) {
+        streamRedirectCache.delete(trimmedRawUrl);
+        fetched.response.body?.cancel().catch(() => {});
+        fetched = await safeFetchWithMeta(trimmedRawUrl, {
+          headers: forwardHeaders,
+        });
+      }
+
+      if (fetched.response.status === 403 || fetched.response.status === 406) {
+        fetched.response.body?.cancel().catch(() => {});
+        fetched = await safeFetchWithMeta(trimmedRawUrl, {
+          headers: {
+            ...forwardHeaders,
+            'User-Agent': 'Lavf/60.16.100',
+          },
+        });
+        if (fetched.response.status === 403 || fetched.response.status === 406) {
+          fetched.response.body?.cancel().catch(() => {});
+          fetched = await safeFetchWithMeta(trimmedRawUrl, {
+            headers: {
+              ...forwardHeaders,
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            },
+          });
+        }
+      } else if (fetched.response.status === 429) {
+        const retryAfterRaw = fetched.response.headers.get('retry-after');
+        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+        if (!Number.isFinite(retryAfterSec) || retryAfterSec <= 2) {
+          const waitMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? Math.min(1500, Math.round(retryAfterSec * 1000))
+              : 700;
+          fetched.response.body?.cancel().catch(() => {});
+          await new Promise((r) => setTimeout(r, waitMs));
+          fetched = await safeFetchWithMeta(initialFetchUrl, {
+            headers: {
+              ...forwardHeaders,
+              'User-Agent': 'Lavf/60.16.100',
+            },
+          });
+        }
+      }
+
+      const { response: upstream, finalUrl } = fetched;
+      if (!upstream.ok) {
+        upstream.body?.cancel().catch(() => {});
+        const retryAfter = upstream.headers.get('retry-after');
+        if (retryAfter) res.setHeader('Retry-After', retryAfter);
+        res.status(upstream.status).json({
+          error: `Izvorni poslužitelj vratio je HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+
+      if (finalUrl !== trimmedRawUrl && !req.headers.range) {
+        if (streamRedirectCache.size > 200) streamRedirectCache.clear();
+        streamRedirectCache.set(trimmedRawUrl, {
+          finalUrl,
+          expiresAt: Date.now() + 25_000,
+        });
+      }
+
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       const lowerCt = contentType.toLowerCase();
       const isM3u8Candidate =
@@ -1650,7 +1975,9 @@ async function startServer() {
       }
 
       const reader = upstream.body.getReader();
+      let clientAborted = false;
       req.on('close', () => {
+        clientAborted = true;
         reader.cancel().catch(() => {});
       });
 
@@ -1731,6 +2058,12 @@ async function startServer() {
           })
           .join('\n');
 
+        if (m3u8ProxyCache.size > 200) m3u8ProxyCache.clear();
+        m3u8ProxyCache.set(trimmedRawUrl, {
+          body: rewritten,
+          expiresAt: Date.now() + 1200,
+        });
+
         res.status(upstream.status);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
@@ -1740,19 +2073,40 @@ async function startServer() {
 
       res.status(upstream.status);
       res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Accel-Buffering', 'no');
       const acceptRanges = upstream.headers.get('accept-ranges');
       const contentRange = upstream.headers.get('content-range');
       const contentLength = upstream.headers.get('content-length');
       if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
       if (contentRange) res.setHeader('Content-Range', contentRange);
       if (contentLength) res.setHeader('Content-Length', contentLength);
+      res.flushHeaders?.();
 
-      while (true) {
+      while (!clientAborted) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) res.write(Buffer.from(value));
+        if (done || clientAborted) break;
+        if (value) {
+          const okToWrite = res.write(Buffer.from(value));
+          if (!okToWrite && !clientAborted) {
+            await new Promise<void>((resolve) => {
+              const onDrain = () => {
+                res.off('close', onClose);
+                resolve();
+              };
+              const onClose = () => {
+                res.off('drain', onDrain);
+                resolve();
+              };
+              res.once('drain', onDrain);
+              res.once('close', onClose);
+            });
+          }
+        }
       }
-      res.end();
+      if (!clientAborted && !res.writableEnded) {
+        res.end();
+      }
     } catch (err) {
       if (!res.headersSent) {
         res.status(502).json({
@@ -1762,22 +2116,54 @@ async function startServer() {
     }
   });
 
-  // Safe SSRF-checked picon/logo proxy so HTTP channel picons load cleanly over HTTPS
+  const piconCache = new Map<string, { body: Buffer; contentType: string; expiresAt: number }>();
+  const piconHostCooldown = new Map<string, number>();
+  const piconHostInFlight = new Map<string, number>();
+
+  // Safe SSRF-checked picon/logo proxy so HTTP channel picons load cleanly over HTTPS without flooding IPTV hosts
   app.get('/api/iptv/picon', async (req, res) => {
     const rawUrl = req.query.url;
     if (typeof rawUrl !== 'string' || !rawUrl) {
       res.status(400).end();
       return;
     }
+    const trimmedUrl = rawUrl.trim();
+    const cached = piconCache.get(trimmedUrl);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(cached.body);
+      return;
+    }
+
+    let safeParsed: URL;
     try {
-      await assertSafeExternalUrl(rawUrl);
+      safeParsed = await assertSafeExternalUrl(trimmedUrl);
     } catch {
       res.status(400).end();
       return;
     }
+
+    const hostKey = safeParsed.hostname.toLowerCase();
+    const cooldownUntil = piconHostCooldown.get(hostKey) || 0;
+    if (cooldownUntil > Date.now()) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).end();
+      return;
+    }
+
+    const activeForHost = piconHostInFlight.get(hostKey) || 0;
+    if (activeForHost >= 2) {
+      // Drop burst logo fetches cleanly instead of triggering HTTP 429 on IPTV providers
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).end();
+      return;
+    }
+
+    piconHostInFlight.set(hostKey, activeForHost + 1);
     try {
       const { response: upstream } = await safeFetchWithMeta(
-        rawUrl,
+        trimmedUrl,
         {
           headers: {
             'User-Agent': 'Wizard-IPTV/1.0',
@@ -1785,14 +2171,20 @@ async function startServer() {
           },
         },
         3,
-        10000,
+        6500,
       );
       if (!upstream.ok || !upstream.body) {
+        if (upstream.status === 429 || upstream.status === 403 || upstream.status >= 500) {
+          piconHostCooldown.set(hostKey, Date.now() + 90_000);
+        }
+        upstream.body?.cancel().catch(() => {});
+        res.setHeader('Cache-Control', 'no-store');
         res.status(404).end();
         return;
       }
       const ct = (upstream.headers.get('content-type') || '').toLowerCase();
       if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) {
+        upstream.body.cancel().catch(() => {});
         res.status(415).end();
         return;
       }
@@ -1813,11 +2205,26 @@ async function startServer() {
           chunks.push(Buffer.from(value));
         }
       }
-      res.setHeader('Content-Type', ct && ct.startsWith('image/') ? ct : 'image/png');
+      const finalBody = Buffer.concat(chunks);
+      const finalCt = ct && ct.startsWith('image/') ? ct : 'image/png';
+      if (piconCache.size > 150) piconCache.clear();
+      piconCache.set(trimmedUrl, {
+        body: finalBody,
+        contentType: finalCt,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      res.setHeader('Content-Type', finalCt);
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.send(Buffer.concat(chunks));
+      res.send(finalBody);
     } catch {
       if (!res.headersSent) res.status(404).end();
+    } finally {
+      const remaining = (piconHostInFlight.get(hostKey) || 1) - 1;
+      if (remaining <= 0) {
+        piconHostInFlight.delete(hostKey);
+      } else {
+        piconHostInFlight.set(hostKey, remaining);
+      }
     }
   });
 
@@ -2931,7 +3338,7 @@ async function startServer() {
     }
   });
 
-  // Universal FFmpeg transcode endpoint (HEVC/H.265, MPEG-2, VP9, AV1, AC-3, E-AC-3, MP2, DTS, MKV, TS, RTSP, 4K -> fMP4)
+  // Universal FFmpeg transcode endpoint (HEVC/H.265, MPEG-2, VP9, AV1, AC-3, E-AC-3, MP2, DTS, MKV, TS, RTSP, 4K -> MPEG-TS / fMP4)
   const activeTranscoders = new Set<ReturnType<typeof spawn>>();
   app.get('/api/iptv/transcode-stream', async (req, res) => {
     const rawUrl = req.query.url;
@@ -2940,30 +3347,18 @@ async function startServer() {
       return;
     }
 
-    const isRtsp = /^rtsps?:\/\//i.test(rawUrl.trim());
-    const allowHevcCopy = req.query.allowHevcCopy === '1';
+    const trimmedRawUrl = rawUrl.trim();
+    const isRtsp = /^rtsps?:\/\//i.test(trimmedRawUrl);
+    const outContainer = req.query.container === 'ts' ? 'ts' : 'mp4';
 
+    // Validate URL SSRF safety without opening a throwaway GET connection so single-use tokens & max_connections=1 are never burned
     let finalUrl: string;
     try {
-      if (isRtsp) {
-        const safeRtsp = await assertSafeExternalUrl(rawUrl, true);
-        finalUrl = safeRtsp.toString();
-      } else {
-        const meta = await safeFetchWithMeta(rawUrl, {
-          headers: { 'User-Agent': 'Lavf/60.16.100' },
-        });
-        meta.response.body?.cancel().catch(() => {});
-        if (!meta.response.ok) {
-          res.status(502).json({
-            error: `Izvorni poslužitelj vratio je HTTP ${meta.response.status}.`,
-          });
-          return;
-        }
-        finalUrl = meta.finalUrl;
-      }
+      const safeParsed = await assertSafeExternalUrl(trimmedRawUrl, isRtsp);
+      finalUrl = safeParsed.toString();
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Provjera izvornog streama nije uspjela.',
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Nevažeći URL streama.',
       });
       return;
     }
@@ -2981,19 +3376,10 @@ async function startServer() {
     }
 
     let clientClosed = false;
-    let probeProc: ReturnType<typeof spawn> | null = null;
     let ffmpegProc: ReturnType<typeof spawn> | null = null;
 
     const cleanupProcs = () => {
       clientClosed = true;
-      if (probeProc) {
-        try {
-          probeProc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        probeProc = null;
-      }
       if (ffmpegProc) {
         activeTranscoders.delete(ffmpegProc);
         try {
@@ -3007,77 +3393,43 @@ async function startServer() {
 
     req.on('close', cleanupProcs);
 
-    // Quick ffprobe to check if video is already H.264 (or HEVC when HW+ native HEVC copy is enabled)
-    const videoCodec = await new Promise<string>((resolve) => {
-      let out = '';
-      let settled = false;
-      const done = (val: string) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(val);
-      };
-      const timer = setTimeout(() => {
-        if (probeProc) {
-          try {
-            probeProc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-          probeProc = null;
-        }
-        done('');
-      }, 4000);
-
-      probeProc = spawn(
-        'ffprobe',
-        [
-          '-protocol_whitelist',
-          'http,https,tcp,tls,crypto,rtsp,rtp,udp',
-          ...(isRtsp ? ['-rtsp_transport', 'tcp'] : ['-user_agent', 'Lavf/60.16.100']),
-          '-v',
-          'error',
-          '-select_streams',
-          'v:0',
-          '-show_entries',
-          'stream=codec_name',
-          '-of',
-          'default=nk=1:nw=1',
-          finalUrl,
-        ],
-        { shell: false },
-      );
-
-      probeProc.stdout?.on('data', (chunk: Buffer) => {
-        out += chunk.toString('utf8');
-      });
-      probeProc.on('close', () => {
-        probeProc = null;
-        done(out.trim().toLowerCase());
-      });
-      probeProc.on('error', () => {
-        probeProc = null;
-        done('');
-      });
-    });
-
-    if (clientClosed) return;
-
     const rawSeek = Number(req.query.ss);
     const seekSec =
       Number.isFinite(rawSeek) && rawSeek > 0 && rawSeek <= 86400 ? Math.floor(rawSeek) : 0;
 
-    const copyVideo =
-      videoCodec === 'h264' || (allowHevcCopy && (videoCodec === 'hevc' || videoCodec === 'h265'));
-    const ffmpegArgs = [
+    const isHlsInput = finalUrl.split('?')[0].toLowerCase().endsWith('.m3u8');
+    const buildFfmpegArgs = (userAgent: string) => [
       '-hide_banner',
       '-loglevel',
       'error',
       '-protocol_whitelist',
       'http,https,tcp,tls,crypto,rtsp,rtp,udp',
-      ...(isRtsp ? ['-rtsp_transport', 'tcp'] : ['-user_agent', 'Lavf/60.16.100']),
+      ...(isRtsp
+        ? ['-rtsp_transport', 'tcp']
+        : isHlsInput
+          ? ['-user_agent', userAgent]
+          : [
+              '-user_agent',
+              userAgent,
+              '-reconnect',
+              '1',
+              '-reconnect_streamed',
+              '1',
+              '-reconnect_delay_max',
+              '2',
+            ]),
+      '-analyzeduration',
+      '3000000',
+      '-probesize',
+      '5000000',
+      '-err_detect',
+      'ignore_err',
       '-fflags',
-      '+genpts+discardcorrupt',
+      '+genpts+discardcorrupt+igndts',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-max_interleave_delta',
+      '0',
       ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
       '-i',
       finalUrl,
@@ -3087,26 +3439,34 @@ async function startServer() {
       '0:a:0?',
       '-sn',
       '-dn',
-      ...(copyVideo
-        ? ['-c:v', 'copy']
-        : [
-            '-c:v',
-            'libx264',
-            '-preset',
-            'ultrafast',
-            '-tune',
-            'zerolatency',
-            '-profile:v',
-            'high',
-            '-level',
-            '5.2',
-            '-pix_fmt',
-            'yuv420p',
-            '-g',
-            '50',
-            '-sc_threshold',
-            '0',
-          ]),
+      '-threads',
+      '0',
+      '-max_muxing_queue_size',
+      '2048',
+      '-vf',
+      "scale='min(1920,iw)':-2",
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-tune',
+      'zerolatency',
+      '-crf',
+      '22',
+      '-maxrate',
+      '6M',
+      '-bufsize',
+      '12M',
+      '-profile:v',
+      'high',
+      '-level',
+      '4.1',
+      '-pix_fmt',
+      'yuv420p',
+      '-g',
+      '50',
+      '-sc_threshold',
+      '0',
       '-c:a',
       'aac',
       '-b:a',
@@ -3115,68 +3475,94 @@ async function startServer() {
       '2',
       '-ar',
       '48000',
-      '-f',
-      'mp4',
-      '-movflags',
-      'frag_keyframe+empty_moov+default_base_moof',
-      '-frag_duration',
-      '1000000',
+      '-af',
+      'aresample=async=1:first_pts=0',
+      ...(outContainer === 'ts'
+        ? ['-f', 'mpegts', '-muxdelay', '0']
+        : [
+            '-f',
+            'mp4',
+            '-movflags',
+            'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+            '-frag_duration',
+            '500000',
+          ]),
       'pipe:1',
     ];
 
-    ffmpegProc = spawn('ffmpeg', ffmpegArgs, { shell: false });
-    activeTranscoders.add(ffmpegProc);
+    const uaChain = ['VLC/3.0.20 LibVLC/3.0.20', 'Lavf/60.16.100'];
 
-    let sentHeader = false;
-    let stderrTail = '';
-
-    ffmpegProc.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
-    });
-
-    ffmpegProc.stdout?.on('data', (chunk: Buffer) => {
+    const spawnWithUa = (uaIndex: number) => {
       if (clientClosed) return;
-      if (!sentHeader) {
-        sentHeader = true;
-        res.status(200);
-        res.setHeader('Content-Type', 'video/mp4');
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-StreamVault-Transcode', copyVideo ? 'copy-aac' : 'h264-aac');
-      }
-      if (!res.write(chunk)) {
-        ffmpegProc?.stdout?.pause();
-        res.once('drain', () => {
-          ffmpegProc?.stdout?.resume();
-        });
-      }
-    });
+      const ua = uaChain[uaIndex];
+      const proc = spawn('ffmpeg', buildFfmpegArgs(ua), { shell: false });
+      ffmpegProc = proc;
+      activeTranscoders.add(proc);
 
-    ffmpegProc.on('close', (code) => {
-      if (ffmpegProc) {
-        activeTranscoders.delete(ffmpegProc);
-        ffmpegProc = null;
-      }
-      if (clientClosed) return;
-      if (!sentHeader && !res.headersSent) {
-        res.status(502).json({
-          error:
-            stderrTail.trim() ||
-            `FFmpeg transkodiranje nije moglo pokrenuti tok (izlazni kod ${code ?? 'nepoznat'}).`,
-        });
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+      let sentHeader = false;
+      let stderrTail = '';
 
-    ffmpegProc.on('error', () => {
-      if (ffmpegProc) {
-        activeTranscoders.delete(ffmpegProc);
-        ffmpegProc = null;
-      }
-      if (!clientClosed && !res.headersSent) {
-        res.status(500).json({ error: 'Pokretanje FFmpeg transkodera nije uspjelo.' });
-      }
-    });
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+      });
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (clientClosed) return;
+        if (!sentHeader) {
+          sentHeader = true;
+          res.status(200);
+          res.setHeader('Content-Type', outContainer === 'ts' ? 'video/mp2t' : 'video/mp4');
+          res.setHeader('Accept-Ranges', 'none');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Accel-Buffering', 'no');
+          res.setHeader('X-StreamVault-Transcode', `h264-aac-${outContainer}`);
+          res.flushHeaders?.();
+        }
+        if (!res.write(chunk)) {
+          proc.stdout?.pause();
+          res.once('drain', () => {
+            proc.stdout?.resume();
+          });
+        }
+      });
+
+      proc.on('close', (code) => {
+        activeTranscoders.delete(proc);
+        if (ffmpegProc === proc) ffmpegProc = null;
+        if (clientClosed) return;
+
+        if (!sentHeader && !res.headersSent) {
+          const lowerErr = stderrTail.toLowerCase();
+          const isAuthOrUaReject =
+            lowerErr.includes('403') ||
+            lowerErr.includes('406') ||
+            lowerErr.includes('401') ||
+            lowerErr.includes('400');
+          if (isAuthOrUaReject && uaIndex + 1 < uaChain.length) {
+            spawnWithUa(uaIndex + 1);
+            return;
+          }
+          const statusCode = lowerErr.includes('429') ? 429 : 502;
+          res.status(statusCode).json({
+            error:
+              stderrTail.trim() ||
+              `FFmpeg transkodiranje nije moglo pokrenuti tok (izlazni kod ${code ?? 'nepoznat'}).`,
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+
+      proc.on('error', () => {
+        activeTranscoders.delete(proc);
+        if (ffmpegProc === proc) ffmpegProc = null;
+        if (!clientClosed && !res.headersSent) {
+          res.status(500).json({ error: 'Pokretanje FFmpeg transkodera nije uspjelo.' });
+        }
+      });
+    };
+
+    spawnWithUa(0);
   });
 
   // Web Sučelje za unos M3U listi, Xtream i Stalker Portala putem MAC adrese i posebnog koda uređaja
@@ -3209,17 +3595,17 @@ async function startServer() {
   const WEB_IMPORT_TTL_MS = 24 * 60 * 60 * 1000;
 
   function normalizeMacAddress(raw: unknown): string {
-    const hex = String(raw || '')
+    const clean = String(raw || '')
       .toUpperCase()
-      .replace(/[^0-9A-F]/g, '');
-    if (hex.length !== 12) return '';
-    return hex.match(/.{1,2}/g)?.join(':') || '';
+      .replace(/[^0-9A-Z]/g, '');
+    if (clean.length !== 12) return '';
+    return clean.match(/.{1,2}/g)?.join(':') || '';
   }
 
   function normalizeMacLookupKey(raw: unknown): string {
     return String(raw || '')
       .toUpperCase()
-      .replace(/[^0-9A-F]/g, '');
+      .replace(/[^0-9A-Z]/g, '');
   }
 
   function normalizeDeviceKey(raw: unknown): string {
@@ -3267,7 +3653,7 @@ async function startServer() {
   function generateRandomDeviceMac(): string {
     const bytes = randomBytes(3);
     const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0').toUpperCase());
-    return `00:1A:79:${hex.join(':')}`;
+    return `ZW:IZ:A1:${hex.join(':')}`;
   }
 
   function verifySessionToken(expected: string, provided: string | undefined): boolean {
@@ -3476,8 +3862,8 @@ async function startServer() {
         return;
       }
     } else if (sourceType === 'stalker') {
-      if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(cleanStalkerMac)) {
-        res.status(400).json({ error: 'Unesite ispravan Stalker URL i MAC adresu (npr. 00:1A:79:XX:XX:XX).' });
+      if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^([0-9A-Z]{2}:){5}[0-9A-Z]{2}$/.test(cleanStalkerMac)) {
+        res.status(400).json({ error: 'Unesite ispravan Stalker URL i MAC adresu (npr. ZW:IZ:A1:XX:XX:XX).' });
         return;
       }
     }
@@ -3570,7 +3956,7 @@ async function startServer() {
       <div class="pair-grid">
         <div class="field">
           <label for="deviceMac">MAC adresa uređaja</label>
-          <input id="deviceMac" class="mono code-input" required maxlength="17" placeholder="00:1A:79:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+          <input id="deviceMac" class="mono code-input" required maxlength="17" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escAttr(prefilledMac)}" />
         </div>
         <div class="field">
           <label for="deviceKey">Posebni ključ (kod)</label>
@@ -3630,7 +4016,7 @@ async function startServer() {
         </div>
         <div class="field">
           <label for="stMac">Stalker MAC adresa (ostavite prazno za MAC uređaja)</label>
-          <input id="stMac" class="mono" placeholder="00:1A:79:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+          <input id="stMac" class="mono" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escAttr(prefilledMac)}" />
         </div>
       </div>
 

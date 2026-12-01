@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
+  ChevronLeft,
   ChevronRight,
   Clapperboard,
   Download,
   ExternalLink,
   Film,
+  LayoutGrid,
   Link2,
+  List,
   Lock,
   Palette,
   Play,
@@ -29,6 +33,7 @@ import type {
   PlaylistSource,
   StreamFormat,
   UiThemeId,
+  VideoUpscaleMode,
 } from '../types/iptv';
 import {
   buildEpgIndex,
@@ -43,10 +48,11 @@ import {
   isAdultContent,
   normalizeChannelCategory,
 } from '../utils/m3uParser';
-import { VideoPlayer } from './VideoPlayer';
+import { VideoPlayer, type QuickDrawerChannelItem } from './VideoPlayer';
 
 interface LiveTvViewProps {
   mode: 'live' | 'vod' | 'series';
+  catalogResetSignal?: number;
   sources: PlaylistSource[];
   selectedSourceId: string;
   unlockedSourceIds: string[];
@@ -59,6 +65,7 @@ interface LiveTvViewProps {
   preferredFormat: StreamFormat;
   decoderMode: DecoderMode;
   prefer4k: boolean;
+  videoUpscaleMode: VideoUpscaleMode;
   uiTheme: UiThemeId;
   useStreamProxy: boolean;
   hideAdultContent: boolean;
@@ -69,6 +76,7 @@ interface LiveTvViewProps {
   onSelectChannel: (channel: Channel) => void;
   onToggleFavorite: (channelId: string) => void;
   onToggleProxy: () => void;
+  onChangeUpscaleMode: (mode: VideoUpscaleMode) => void;
   onCycleTheme: () => void;
   onLoadTestStreams: () => void;
   onOpenSourcesTab: () => void;
@@ -94,6 +102,7 @@ function formatSourceCompactMeta(src: PlaylistSource): string | null {
 
 export function LiveTvView({
   mode,
+  catalogResetSignal = 0,
   sources,
   selectedSourceId,
   unlockedSourceIds,
@@ -106,6 +115,7 @@ export function LiveTvView({
   preferredFormat,
   decoderMode,
   prefer4k,
+  videoUpscaleMode,
   uiTheme,
   useStreamProxy,
   hideAdultContent,
@@ -116,6 +126,7 @@ export function LiveTvView({
   onSelectChannel,
   onToggleFavorite,
   onToggleProxy,
+  onChangeUpscaleMode,
   onCycleTheme,
   onLoadTestStreams,
   onOpenSourcesTab,
@@ -151,6 +162,14 @@ export function LiveTvView({
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSubmitting, setPinSubmitting] = useState(false);
   const [epgOverlayOpen, setEpgOverlayOpen] = useState(false);
+  const [liveViewMode, setLiveViewMode] = useState<'player' | 'timeline'>('player');
+  const [catalogLayout, setCatalogLayout] = useState<'grid' | 'list'>('grid');
+  const [catalogPlayerOpen, setCatalogPlayerOpen] = useState(false);
+  const [timelineOffsetHours, setTimelineOffsetHours] = useState(0);
+  const [timelineSelected, setTimelineSelected] = useState<{
+    channel: Channel;
+    program: EpgProgram;
+  } | null>(null);
   const leftEpgCardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -158,6 +177,15 @@ export function LiveTvView({
       setEpgOverlayOpen(false);
     }
   }, [activeChannel, mode]);
+
+  useEffect(() => {
+    setCatalogPlayerOpen(false);
+  }, [mode, catalogResetSignal]);
+
+  useEffect(() => {
+    setTimelineOffsetHours(0);
+    setTimelineSelected(null);
+  }, [mode, selectedSourceId]);
 
   useEffect(() => {
     setPinInput('');
@@ -457,24 +485,61 @@ export function LiveTvView({
     [activeChannel, filteredChannels, onSelectChannel, scopeChannels],
   );
 
-  const currentProgramTitleMap = useMemo(() => {
-    const map = new Map<string, string>();
+  const currentProgramInfoMap = useMemo(() => {
+    const map = new Map<string, { title: string; progressPct: number; programs: EpgProgram[] }>();
     if (epgPrograms.length === 0 || visibleChannels.length === 0) return map;
     const now = Date.now();
     for (const ch of visibleChannels) {
       const best = selectBestEpgForChannel(ch, epgIndex, now);
       if (best.current?.title) {
-        map.set(ch.id, best.current.title);
+        const span = best.current.stopMs - best.current.startMs;
+        const pct =
+          span > 0
+            ? Math.max(0, Math.min(100, ((now - best.current.startMs) / span) * 100))
+            : 0;
+        map.set(ch.id, {
+          title: best.current.title,
+          progressPct: pct,
+          programs: best.programs,
+        });
+      } else if (best.programs.length > 0) {
+        map.set(ch.id, {
+          title: '',
+          progressPct: 0,
+          programs: best.programs,
+        });
       }
     }
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibleChannels, epgIndex, epgPrograms.length, epgClockTick]);
 
+  const activeChannelNumber = useMemo(() => {
+    if (!activeChannel) return undefined;
+    const pool = filteredChannels.length > 0 ? filteredChannels : scopeChannels;
+    const idx = pool.findIndex((c) => c.id === activeChannel.id);
+    return idx >= 0 ? idx + 1 : undefined;
+  }, [activeChannel, filteredChannels, scopeChannels]);
+
+  const quickDrawerChannels = useMemo<QuickDrawerChannelItem[]>(() => {
+    if (mode !== 'live') return [];
+    const pool = visibleChannels.length > 0 ? visibleChannels : scopeChannels.slice(0, 80);
+    return pool.slice(0, 120).map((ch, idx) => {
+      const info = currentProgramInfoMap.get(ch.id);
+      return {
+        channel: ch,
+        channelNumber: idx + 1,
+        currentTitle: info?.title || null,
+        progressPct: info?.progressPct,
+        isFavorite: favoritesSet.has(ch.id),
+      };
+    });
+  }, [currentProgramInfoMap, favoritesSet, mode, scopeChannels, visibleChannels]);
+
   useEffect(() => {
     if (mode !== 'vod' && mode !== 'series') return;
-    const candidates = filteredChannels
-      .slice(0, 20)
+    const candidates = visibleChannels
+      .slice(0, 40)
       .filter((ch) => !ch.logo && !fetchedPosterIdsRef.current.has(ch.id));
     if (candidates.length === 0) return;
 
@@ -670,6 +735,9 @@ export function LiveTvView({
           setOpenedGroup(group);
           setMobilePane('channels');
           setSearch('');
+          if ((mode === 'vod' || mode === 'series') && catalogLayout === 'grid') {
+            setCatalogPlayerOpen(false);
+          }
         }}
         aria-current={isOpen ? 'true' : undefined}
         className={`w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-between gap-2 text-left text-sm transition-colors ${
@@ -698,7 +766,7 @@ export function LiveTvView({
   return (
     <div className="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
       {/* Left Master-Detail Browser: order-2 on mobile/tablet so VideoPlayer is first, order-1 on desktop */}
-      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[680px]">
+      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[calc(100vh-140px)]">
         {/* Mobile pane switcher (< sm) */}
         <div className="sm:hidden grid grid-cols-2 gap-1.5 p-2 sv-surface-alt border-b sv-border">
           <button
@@ -732,7 +800,7 @@ export function LiveTvView({
         <div
           className={`${
             mobilePane === 'categories' ? 'flex' : 'hidden sm:flex'
-          } w-full sm:w-[240px] xl:w-[260px] flex-col min-h-0 max-h-[460px] sm:max-h-[680px]`}
+          } w-full sm:w-[225px] md:w-[245px] xl:w-[270px] 2xl:w-[300px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-140px)]`}
         >
           {/* Source Selector Section */}
           <div className="border-b sv-border flex flex-col">
@@ -1007,12 +1075,15 @@ export function LiveTvView({
           )}
         </div>
 
-        {/* Column 2: Side Channel List for the opened category */}
-        {!isSelectedSourceLocked && (activeOpenedGroup !== null || mobilePane === 'channels') && (
+        {/* Column 2: Side Channel List (hidden when Timeline EPG or VOD/Series Poster Grid is active on desktop) */}
+        {!isSelectedSourceLocked &&
+          (activeOpenedGroup !== null || mobilePane === 'channels') &&
+          !(mode === 'live' && liveViewMode === 'timeline') &&
+          !((mode === 'vod' || mode === 'series') && catalogLayout === 'grid') && (
           <div
             className={`${
               mobilePane === 'channels' ? 'flex' : 'hidden sm:flex'
-            } w-full sm:flex-1 lg:w-[290px] xl:w-[315px] flex-col min-h-0 max-h-[460px] sm:max-h-[680px]`}
+            } w-full sm:flex-1 lg:w-[280px] xl:w-[320px] 2xl:w-[360px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-140px)]`}
           >
             <div className="p-3.5 border-b sv-border space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -1079,12 +1150,14 @@ export function LiveTvView({
                 </div>
               ) : (
                 <>
-                  {visibleChannels.map((ch) => {
+                  {visibleChannels.map((ch, idx) => {
                     const isSelected = activeChannel?.id === ch.id;
                     const isFav = favoritesSet.has(ch.id);
                     const isMediaCatalog =
                       ch.contentType === 'vod' || ch.contentType === 'series';
-                    const currentTitle = currentProgramTitleMap.get(ch.id) || null;
+                    const epgInfo = currentProgramInfoMap.get(ch.id);
+                    const currentTitle = epgInfo?.title || null;
+                    const progressPct = epgInfo?.progressPct ?? 0;
                     const thumb = resolveThumbForChannel(ch);
 
                     return (
@@ -1114,12 +1187,15 @@ export function LiveTvView({
                             if (prevEl && prevEl.dataset.channelRow === 'true') prevEl.focus();
                           }
                         }}
-                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[56px] transition-colors cursor-pointer ${
+                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[58px] transition-colors cursor-pointer ${
                           isSelected ? 'sv-accent-soft' : 'sv-hover'
                         }`}
                         onClick={() => onSelectChannel(ch)}
                       >
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <span className="font-mono text-[11px] sv-text-muted tabular-nums w-7 shrink-0 text-right">
+                            {String(idx + 1).padStart(3, '0')}
+                          </span>
                           <div
                             className={`sv-surface-alt border sv-border flex items-center justify-center shrink-0 overflow-hidden bg-black/35 ${
                               isMediaCatalog ? 'w-9 h-12 rounded-md' : 'w-10 h-10 rounded-lg p-1'
@@ -1151,7 +1227,7 @@ export function LiveTvView({
                               <Tv className="w-4 h-4 sv-text-muted" />
                             )}
                           </div>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1 space-y-1">
                             <div
                               className={`text-sm font-medium truncate ${
                                 isSelected ? 'sv-accent-text' : 'sv-text'
@@ -1160,8 +1236,18 @@ export function LiveTvView({
                               {ch.name}
                             </div>
                             {currentTitle && (
-                              <div className="text-xs sv-text-muted truncate">
-                                {currentTitle}
+                              <div className="space-y-1">
+                                <div className="text-xs sv-text-muted truncate">
+                                  {currentTitle}
+                                </div>
+                                {progressPct > 0 && (
+                                  <div className="w-full h-[2px] rounded-full bg-white/15 overflow-hidden">
+                                    <div
+                                      className="h-full bg-[var(--sv-accent)]"
+                                      style={{ width: `${progressPct}%` }}
+                                    />
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1265,14 +1351,366 @@ export function LiveTvView({
           </div>
         ) : (
           <>
+            {/* Mode View Toolbar: Live TV Timeline toggle OR VOD/Series Poster Wall + Search */}
+            <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {(mode === 'vod' || mode === 'series') &&
+                  catalogLayout === 'grid' &&
+                  catalogPlayerOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setCatalogPlayerOpen(false)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Natrag na postere</span>
+                    </button>
+                  )}
+                <span className="text-xs sm:text-sm font-semibold sv-text truncate">
+                  {activeOpenedGroup || 'Sve'}
+                </span>
+                <span className="text-xs sv-text-muted tabular-nums shrink-0">
+                  · {filteredChannels.length}{' '}
+                  {mode === 'vod' ? 'filmova' : mode === 'series' ? 'serija' : 'kanala'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 flex-1 sm:flex-initial justify-end">
+                {((mode === 'vod' || mode === 'series') && catalogLayout === 'grid' && !catalogPlayerOpen) ||
+                (mode === 'live' && liveViewMode === 'timeline') ? (
+                  <div className="relative flex-1 sm:w-56 min-w-[160px]">
+                    <Search className="w-3.5 h-3.5 sv-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder={`Pretraži "${activeOpenedGroup || 'Sve'}"...`}
+                      className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg pl-8 pr-3 py-1.5 text-xs sv-text placeholder:opacity-60 outline-none transition-colors"
+                    />
+                  </div>
+                ) : null}
+
+                {mode === 'live' ? (
+                  <div className="inline-flex items-center gap-1 p-1 sv-surface-alt border sv-border rounded-lg shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setLiveViewMode('player')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        liveViewMode === 'player'
+                          ? 'sv-accent-bg'
+                          : 'sv-text-secondary sv-hover'
+                      }`}
+                    >
+                      <Tv className="w-3.5 h-3.5" />
+                      <span>Player</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLiveViewMode('timeline')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        liveViewMode === 'timeline'
+                          ? 'sv-accent-bg'
+                          : 'sv-text-secondary sv-hover'
+                      }`}
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>EPG Linija</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center gap-1 p-1 sv-surface-alt border sv-border rounded-lg shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCatalogLayout('grid')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        catalogLayout === 'grid'
+                          ? 'sv-accent-bg'
+                          : 'sv-text-secondary sv-hover'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                      <span>Poster mreža</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCatalogLayout('list')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        catalogLayout === 'list'
+                          ? 'sv-accent-bg'
+                          : 'sv-text-secondary sv-hover'
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                      <span>Popis</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {mode === 'live' && liveViewMode === 'timeline' ? (
+              (() => {
+                const nowMs = Date.now();
+                const halfHourMs = 30 * 60 * 1000;
+                const alignedNow = Math.floor(nowMs / halfHourMs) * halfHourMs;
+                const windowStartMs = alignedNow + timelineOffsetHours * 60 * 60 * 1000;
+                const windowDurationMs = 4 * 60 * 60 * 1000; // 4h horizontal grid
+                const windowEndMs = windowStartMs + windowDurationMs;
+                const slotTimes = Array.from({ length: 8 }, (_, i) => windowStartMs + i * halfHourMs);
+                const nowPct = ((nowMs - windowStartMs) / windowDurationMs) * 100;
+                const showNowMarker = nowPct >= 0 && nowPct <= 100;
+                const timelineRows = visibleChannels.slice(0, 40);
+
+                return (
+                  <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col">
+                    <div className="px-4 py-3 border-b sv-border sv-surface-alt flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <h3 className="text-sm font-semibold sv-text">
+                          TV Vodič — Vremenska linija (4 sata)
+                        </h3>
+                        <p className="text-[11px] sv-text-muted tabular-nums">
+                          Kliknite na emisiju za pregled ili na kanal za trenutno pokretanje
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setTimelineOffsetHours((h) => h - 2)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium sv-surface sv-hover border sv-border rounded-lg whitespace-nowrap"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          -2h
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTimelineOffsetHours(0)}
+                          className="px-2.5 py-1.5 text-xs font-medium sv-accent-bg rounded-lg whitespace-nowrap"
+                        >
+                          Sada
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTimelineOffsetHours((h) => h + 2)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium sv-surface sv-hover border sv-border rounded-lg whitespace-nowrap"
+                        >
+                          +2h
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {timelineSelected && (
+                      <div className="px-4 py-3 border-b sv-border bg-blue-600/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs sv-accent-text tabular-nums">
+                            {timelineSelected.channel.name} ·{' '}
+                            {new Date(timelineSelected.program.startMs).toLocaleTimeString('hr-HR', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}{' '}
+                            –{' '}
+                            {new Date(timelineSelected.program.stopMs).toLocaleTimeString('hr-HR', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                          <div className="text-sm font-semibold sv-text truncate">
+                            {timelineSelected.program.title}
+                          </div>
+                          {timelineSelected.program.description && (
+                            <p className="text-xs sv-text-muted line-clamp-2">
+                              {timelineSelected.program.description}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectChannel(timelineSelected.channel);
+                              setLiveViewMode('player');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium sv-accent-bg rounded-lg whitespace-nowrap"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            Gledaj kanal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTimelineSelected(null)}
+                            aria-label="Zatvori najavu"
+                            className="p-2 rounded-lg sv-surface border sv-border sv-text-muted sv-hover"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {timelineRows.length === 0 ? (
+                      <div className="p-10 text-center text-xs sv-text-muted">
+                        Nema kanala u odabranoj kategoriji za prikaz vremenske linije.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <div className="min-w-[820px]">
+                          {/* Time Axis Header */}
+                          <div className="flex border-b sv-border sv-surface-alt">
+                            <div className="w-48 sm:w-56 shrink-0 px-3 py-2 text-xs font-semibold sv-text-secondary border-r sv-border">
+                              Kanal
+                            </div>
+                            <div className="flex-1 grid grid-cols-8 relative">
+                              {slotTimes.map((t) => (
+                                <div
+                                  key={t}
+                                  className="px-2 py-2 text-[11px] font-mono sv-text-muted tabular-nums border-r sv-border/60 last:border-r-0"
+                                >
+                                  {new Date(t).toLocaleTimeString('hr-HR', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </div>
+                              ))}
+                              {showNowMarker && (
+                                <div
+                                  className="absolute inset-y-0 w-0.5 bg-red-500 z-10 pointer-events-none"
+                                  style={{ left: `${nowPct}%` }}
+                                />
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Channel Timeline Rows */}
+                          <div className="divide-y sv-border max-h-[62vh] overflow-y-auto">
+                            {timelineRows.map((ch, rowIdx) => {
+                              const thumb = resolveThumbForChannel(ch);
+                              const info = currentProgramInfoMap.get(ch.id);
+                              const progs = (info?.programs || []).filter(
+                                (p) => p.stopMs > windowStartMs && p.startMs < windowEndMs,
+                              );
+                              const isCurrentCh = activeChannel?.id === ch.id;
+
+                              return (
+                                <div
+                                  key={ch.id}
+                                  className={`flex items-stretch min-h-[54px] ${
+                                    isCurrentCh ? 'bg-blue-600/10' : ''
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectChannel(ch);
+                                      setLiveViewMode('player');
+                                    }}
+                                    className="w-48 sm:w-56 shrink-0 px-3 py-2 border-r sv-border flex items-center gap-2 text-left sv-hover transition-colors"
+                                  >
+                                    <span className="font-mono text-[11px] sv-text-muted tabular-nums w-6 shrink-0">
+                                      {String(rowIdx + 1).padStart(2, '0')}
+                                    </span>
+                                    <div className="w-8 h-8 rounded-md sv-surface-alt border sv-border p-0.5 flex items-center justify-center shrink-0 overflow-hidden bg-black/35">
+                                      {thumb.src ? (
+                                        <img
+                                          src={thumb.src}
+                                          alt={ch.name}
+                                          loading="lazy"
+                                          referrerPolicy="no-referrer"
+                                          className="w-full h-full object-contain"
+                                        />
+                                      ) : (
+                                        <Tv className="w-3.5 h-3.5 sv-text-muted" />
+                                      )}
+                                    </div>
+                                    <span className="text-xs font-medium sv-text truncate flex-1">
+                                      {ch.name}
+                                    </span>
+                                  </button>
+
+                                  <div className="flex-1 relative overflow-hidden bg-black/15">
+                                    {showNowMarker && (
+                                      <div
+                                        className="absolute inset-y-0 w-0.5 bg-red-500/70 z-10 pointer-events-none"
+                                        style={{ left: `${nowPct}%` }}
+                                      />
+                                    )}
+                                    {progs.length === 0 ? (
+                                      <div className="h-full flex items-center px-3 text-[11px] sv-text-muted">
+                                        Nema EPG rasporeda u ovom terminu
+                                      </div>
+                                    ) : (
+                                      progs.map((prog) => {
+                                        const clampedStart = Math.max(windowStartMs, prog.startMs);
+                                        const clampedEnd = Math.min(windowEndMs, prog.stopMs);
+                                        const leftPct =
+                                          ((clampedStart - windowStartMs) / windowDurationMs) * 100;
+                                        const widthPct = Math.max(
+                                          2,
+                                          ((clampedEnd - clampedStart) / windowDurationMs) * 100,
+                                        );
+                                        const isLiveProg = nowMs >= prog.startMs && nowMs < prog.stopMs;
+
+                                        return (
+                                          <button
+                                            key={prog.id}
+                                            type="button"
+                                            onClick={() =>
+                                              setTimelineSelected({ channel: ch, program: prog })
+                                            }
+                                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                                            title={`${prog.title} (${new Date(prog.startMs).toLocaleTimeString('hr-HR', { hour: '2-digit', minute: '2-digit' })} – ${new Date(prog.stopMs).toLocaleTimeString('hr-HR', { hour: '2-digit', minute: '2-digit' })})`}
+                                            className={`absolute top-1 bottom-1 px-2 rounded-md border text-left overflow-hidden transition-colors ${
+                                              isLiveProg
+                                                ? 'sv-accent-soft border-blue-500/60 text-white'
+                                                : 'sv-surface-alt sv-hover sv-border sv-text-secondary'
+                                            }`}
+                                          >
+                                            <div className="text-[11px] font-medium truncate leading-tight">
+                                              {prog.title}
+                                            </div>
+                                            <div className="text-[10px] sv-text-muted tabular-nums truncate">
+                                              {new Date(prog.startMs).toLocaleTimeString('hr-HR', {
+                                                hour: '2-digit',
+                                                minute: '2-digit',
+                                              })}
+                                            </div>
+                                          </button>
+                                        );
+                                      })
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
+            ) : (
+              <>
+            {(mode === 'live' ||
+              catalogLayout === 'list' ||
+              (catalogPlayerOpen && Boolean(activeChannel))) && (
             <VideoPlayer
-              channel={activeChannel}
+              channel={
+                mode === 'live' ||
+                catalogPlayerOpen ||
+                activeChannel?.contentType === mode
+                  ? activeChannel
+                  : null
+              }
+              channelNumber={activeChannelNumber}
               channelPicon={activeChannelPiconRaw}
               fallbackPicon={activeChannelFallbackPiconRaw}
               currentProgram={currentProgram}
+              nextProgram={nextProgram}
               epgTimeline={epgOverlayPrograms}
               epgSourceName={activeEpgSourceName}
               epgDetailsOpen={mode === 'live' && epgOverlayOpen}
+              quickChannels={quickDrawerChannels}
+              onSelectQuickChannel={onSelectChannel}
               onCloseEpgDetails={() => {
                 setEpgOverlayOpen(false);
                 window.requestAnimationFrame(() => {
@@ -1295,6 +1733,8 @@ export function LiveTvView({
               preferredFormat={preferredFormat}
               decoderMode={decoderMode}
               prefer4k={prefer4k}
+              videoUpscaleMode={videoUpscaleMode}
+              onChangeUpscaleMode={onChangeUpscaleMode}
               useStreamProxy={useStreamProxy}
               onToggleProxy={onToggleProxy}
               onPreviousChannel={() => handleStepChannel(-1)}
@@ -1303,6 +1743,7 @@ export function LiveTvView({
               onOpenSourcesTab={onOpenSourcesTab}
               onSeriesInfoLoaded={handleSeriesInfoLoaded}
             />
+            )}
 
             {mode === 'live' ? (
           <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-4 sm:p-5">
@@ -1498,8 +1939,14 @@ export function LiveTvView({
               similarLocalChannels.length > 0 ||
               (imdbMeta?.similarTitles && imdbMeta.similarTitles.length > 0);
 
+            const isCatalogGridBrowse =
+              (mode === 'vod' || mode === 'series') &&
+              catalogLayout === 'grid' &&
+              !catalogPlayerOpen;
+
             return (
               <div className="space-y-5">
+                {!isCatalogGridBrowse && (
                 <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-5">
                   {!activeChannel ? (
                     <div className="space-y-1 min-w-0">
@@ -1688,9 +2135,10 @@ export function LiveTvView({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* Similar Recommended Movies & Series in VOD / Catalog */}
-                {activeChannel && hasRecommendations && (
+                {!isCatalogGridBrowse && activeChannel && hasRecommendations && (
                   <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-5 space-y-4">
                     <div className="flex items-center justify-between gap-3">
                       <div className="space-y-0.5">
@@ -1850,10 +2298,165 @@ export function LiveTvView({
                     )}
                   </div>
                 )}
+
+                {/* VOD / Series Poster Wall Grid (Primary Main-Screen View when browsing VOD / Serije) */}
+                {isCatalogGridBrowse && (
+                  <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="text-sm font-semibold sv-text">
+                        {mode === 'series' ? 'Serije — Poster galerija' : 'VOD — Poster galerija'}
+                      </h3>
+                      <span className="text-xs sv-text-muted tabular-nums">
+                        Prikazano {visibleChannels.length} od {filteredChannels.length}
+                      </span>
+                    </div>
+
+                    {filteredChannels.length === 0 ? (
+                      <div className="py-10 text-center space-y-3">
+                        <p className="text-sm sv-text-muted">
+                          {scopeChannels.length === 0
+                            ? emptyMessage
+                            : `Nema naslova za traženi pojam u kategoriji "${activeOpenedGroup || 'Sve'}".`}
+                        </p>
+                        {scopeChannels.length === 0 && (
+                          <div className="flex flex-wrap justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={onOpenSourcesTab}
+                              className="px-3.5 py-2 text-xs font-medium sv-accent-bg rounded-lg transition-colors"
+                            >
+                              Dodaj izvor
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onLoadTestStreams}
+                              className="px-3.5 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors"
+                            >
+                              Testni streamovi
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3.5">
+                          {visibleChannels.map((ch) => {
+                            const isSelected = activeChannel?.id === ch.id;
+                            const isFav = favoritesSet.has(ch.id);
+                            const thumb = resolveThumbForChannel(ch);
+                            return (
+                              <div
+                                key={ch.id}
+                                className={`group relative flex flex-col rounded-xl sv-surface-alt border transition-all overflow-hidden ${
+                                  isSelected
+                                    ? 'border-[var(--sv-accent)] ring-2 ring-[var(--sv-accent)]/40'
+                                    : 'sv-border hover:border-blue-500/60'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectChannel(ch);
+                                    setCatalogPlayerOpen(true);
+                                    window.requestAnimationFrame(() => {
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    });
+                                  }}
+                                  className="flex flex-col text-left flex-1 focus:outline-none"
+                                >
+                                  <div className="relative w-full aspect-[2/3] bg-gradient-to-br from-slate-900 via-slate-950 to-black overflow-hidden flex items-center justify-center">
+                                    {thumb.src ? (
+                                      <img
+                                        src={thumb.src}
+                                        alt={ch.name}
+                                        loading="lazy"
+                                        referrerPolicy="no-referrer"
+                                        onError={() =>
+                                          handleListPiconError(
+                                            ch.id,
+                                            thumb.primaryRaw,
+                                            thumb.epgRaw,
+                                            thumb.stage,
+                                          )
+                                        }
+                                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                                      />
+                                    ) : (
+                                      <div className="p-3 text-center flex flex-col items-center justify-center gap-2">
+                                        {mode === 'series' ? (
+                                          <Clapperboard className="w-8 h-8 text-amber-400/80" />
+                                        ) : (
+                                          <Film className="w-8 h-8 text-sky-400/80" />
+                                        )}
+                                        <span className="text-[11px] text-slate-300 line-clamp-3 leading-snug">
+                                          {ch.name}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-start p-2.5">
+                                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-white">
+                                        <Play className="w-3.5 h-3.5 fill-current text-[var(--sv-accent-text)]" />
+                                        Pokreni
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  <div className="p-2.5 space-y-1 min-w-0">
+                                    <div
+                                      className={`text-xs font-semibold truncate ${
+                                        isSelected ? 'sv-accent-text' : 'sv-text'
+                                      }`}
+                                    >
+                                      {ch.name}
+                                    </div>
+                                    <div className="text-[11px] sv-text-muted truncate tabular-nums">
+                                      {ch.year ? `${ch.year}` : ch.group}
+                                      {ch.rating ? ` · ★ ${ch.rating}` : ''}
+                                    </div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onToggleFavorite(ch.id);
+                                  }}
+                                  aria-label={isFav ? 'Ukloni iz favorita' : 'Dodaj u favorite'}
+                                  className={`absolute top-2 right-2 p-1.5 rounded-lg bg-black/65 backdrop-blur-sm border border-white/10 transition-colors ${
+                                    isFav ? 'text-amber-400' : 'text-slate-300 hover:text-amber-400'
+                                  }`}
+                                >
+                                  <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {filteredChannels.length > visibleChannels.length && (
+                          <div className="pt-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setVisibleCount((prev) => prev + 100)}
+                              className="px-5 py-2.5 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text rounded-lg transition-colors"
+                            >
+                              Prikaži još (+
+                              {Math.min(100, filteredChannels.length - visibleChannels.length)} od{' '}
+                              {filteredChannels.length - visibleChannels.length} preostalih)
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })()
         )}
+            </>
+            )}
           </>
         )}
       </section>
