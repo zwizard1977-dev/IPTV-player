@@ -11,7 +11,8 @@ WORKDIR /app
 
 # Kopiranje package datoteka i instalacija paketa
 COPY package*.json ./
-RUN npm install
+RUN npm install --legacy-peer-deps
+
 
 # Kopiranje ostatka koda projekta
 COPY . .
