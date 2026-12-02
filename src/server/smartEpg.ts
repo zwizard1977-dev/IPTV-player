@@ -42,36 +42,115 @@ const BAZA_OE = 'https://www.open-epg.com/files/';
 const BAZA_FE = 'https://www.free-epg.de/api/epg/';
 
 export const SMART_EPG_SOURCES: EpgSourceSpec[] = [
+  // EX-YU & Balkan (HR, RS, BA, SI, CG, MK, AL)
   { url: `${BAZA_ES}epg_ripper_HR1.xml.gz`, label: 'epg_ripper_HR1', tags: ['hr', 'exyu'] },
   { url: `${BAZA_OE}croatia.xml.gz`, label: 'croatia.xml.gz', tags: ['hr', 'exyu'] },
+  { url: `${BAZA_OE}croatia1.xml.gz`, label: 'croatia1.xml.gz', tags: ['hr', 'exyu'] },
   { url: `${BAZA_FE}hr.xml.gz`, label: 'free-epg hr', tags: ['hr', 'exyu'] },
   { url: 'https://tvprofil.net/xmltv/data/epg_tvprofil.net.xml', label: 'tvprofil.net', tags: ['hr', 'ba', 'rs', 'slo', 'exyu'] },
   { url: 'https://tvprofil.net/xmltv/data/epg_sport_live_tvprofil.net.xml', label: 'tvprofil sport', tags: ['hr', 'ba', 'rs', 'slo', 'exyu', 'sport'] },
   { url: `${BAZA_SF}epg.xml.gz`, label: 'serbianforum epg', tags: ['rs', 'ba', 'hr', 'cg', 'exyu'] },
   { url: `${BAZA_ES}epg_ripper_SPORTKLUB1.xml.gz`, label: 'epg_ripper_SPORTKLUB1', tags: ['hr', 'rs', 'ba', 'slo', 'exyu', 'sport'] },
   { url: `${BAZA_ES}epg_ripper_BA1.xml.gz`, label: 'epg_ripper_BA1', tags: ['ba', 'exyu'] },
+  { url: `${BAZA_OE}bosnia1.xml.gz`, label: 'bosnia1.xml.gz', tags: ['ba', 'exyu'] },
   { url: `${BAZA_ES}epg_ripper_RS1.xml.gz`, label: 'epg_ripper_RS1', tags: ['rs', 'exyu'] },
   { url: `${BAZA_OE}serbia.xml.gz`, label: 'serbia.xml.gz', tags: ['rs', 'exyu'] },
+  { url: `${BAZA_OE}serbia1.xml.gz`, label: 'serbia1.xml.gz', tags: ['rs', 'exyu'] },
   { url: `${BAZA_OE}slovenia.xml.gz`, label: 'slovenia.xml.gz', tags: ['slo', 'exyu'] },
+  { url: `${BAZA_OE}slovenia1.xml.gz`, label: 'slovenia1.xml.gz', tags: ['slo', 'exyu'] },
   { url: `${BAZA_OE}montenegro.xml.gz`, label: 'montenegro.xml.gz', tags: ['cg', 'exyu'] },
+  { url: `${BAZA_OE}macedonia1.xml.gz`, label: 'macedonia1.xml.gz', tags: ['mk', 'exyu'] },
+  { url: `${BAZA_OE}albania1.xml.gz`, label: 'albania1.xml.gz', tags: ['al'] },
+  { url: `${BAZA_FE}al.xml.gz`, label: 'free-epg al', tags: ['al'] },
   { url: 'http://epgtvviet.ddns.net/epg.xml', label: 'epgtvviet', tags: ['exyu'] },
-  { url: `${BAZA_PW}epg_DE.xml.gz`, label: 'epg.pw DE', tags: ['de'] },
+
+  // DACH (Njemačka, Austrija, Švicarska)
   { url: `${BAZA_ES}epg_ripper_DE1.xml.gz`, label: 'epg_ripper_DE1', tags: ['de'] },
+  { url: `${BAZA_PW}epg_DE.xml.gz`, label: 'epg.pw DE', tags: ['de'] },
   { url: `${BAZA_OE}germany.xml.gz`, label: 'germany.xml.gz', tags: ['de'] },
+  { url: `${BAZA_OE}germany1.xml.gz`, label: 'germany1.xml.gz', tags: ['de'] },
   { url: `${BAZA_FE}de.xml.gz`, label: 'free-epg de', tags: ['de'] },
   { url: `${BAZA_ES}epg_ripper_AT1.xml.gz`, label: 'epg_ripper_AT1', tags: ['at', 'de'] },
   { url: `${BAZA_OE}austria.xml.gz`, label: 'austria.xml.gz', tags: ['at', 'de'] },
+  { url: `${BAZA_OE}austria1.xml.gz`, label: 'austria1.xml.gz', tags: ['at', 'de'] },
   { url: `${BAZA_ES}epg_ripper_CH1.xml.gz`, label: 'epg_ripper_CH1', tags: ['ch', 'de'] },
+  { url: `${BAZA_OE}switzerland1.xml.gz`, label: 'switzerland1.xml.gz', tags: ['ch', 'de'] },
+
+  // UK, Irska, SAD, Kanada, Australija, Sport
   { url: `${BAZA_ES}epg_ripper_UK1.xml.gz`, label: 'epg_ripper_UK1', tags: ['uk'] },
+  { url: `${BAZA_OE}uk1.xml.gz`, label: 'uk1.xml.gz', tags: ['uk'] },
+  { url: `${BAZA_ES}epg_ripper_IE1.xml.gz`, label: 'epg_ripper_IE1', tags: ['ie', 'uk'] },
+  { url: `${BAZA_ES}epg_ripper_US2.xml.gz`, label: 'epg_ripper_US2', tags: ['us'] },
+  { url: `${BAZA_ES}epg_ripper_US_SPORTS1.xml.gz`, label: 'epg_ripper_US_SPORTS1', tags: ['us', 'sport'] },
+  { url: `${BAZA_OE}unitedstates1.xml.gz`, label: 'unitedstates1.xml.gz', tags: ['us'] },
+  { url: `${BAZA_OE}unitedstates2.xml.gz`, label: 'unitedstates2.xml.gz', tags: ['us'] },
+  { url: `${BAZA_ES}epg_ripper_CA2.xml.gz`, label: 'epg_ripper_CA2', tags: ['ca'] },
+  { url: `${BAZA_OE}canada1.xml.gz`, label: 'canada1.xml.gz', tags: ['ca'] },
+  { url: `${BAZA_ES}epg_ripper_AU1.xml.gz`, label: 'epg_ripper_AU1', tags: ['au'] },
+  { url: `${BAZA_OE}australia1.xml.gz`, label: 'australia1.xml.gz', tags: ['au'] },
+
+  // Zapadna i Južna Europa (IT, FR, ES, PT, NL, BE)
   { url: `${BAZA_ES}epg_ripper_IT1.xml.gz`, label: 'epg_ripper_IT1', tags: ['it'] },
+  { url: `${BAZA_OE}italy1.xml.gz`, label: 'italy1.xml.gz', tags: ['it'] },
+  { url: `${BAZA_ES}epg_ripper_FR1.xml.gz`, label: 'epg_ripper_FR1', tags: ['fr'] },
   { url: `${BAZA_OE}france.xml.gz`, label: 'france.xml.gz', tags: ['fr'] },
+  { url: `${BAZA_OE}france1.xml.gz`, label: 'france1.xml.gz', tags: ['fr'] },
   { url: `${BAZA_FE}fr.xml.gz`, label: 'free-epg fr', tags: ['fr'] },
+  { url: `${BAZA_PW}epg_FR.xml.gz`, label: 'epg.pw FR', tags: ['fr'] },
+  { url: `${BAZA_ES}epg_ripper_ES1.xml.gz`, label: 'epg_ripper_ES1', tags: ['es'] },
+  { url: `${BAZA_OE}spain1.xml.gz`, label: 'spain1.xml.gz', tags: ['es'] },
+  { url: `${BAZA_OE}spain2.xml.gz`, label: 'spain2.xml.gz', tags: ['es'] },
+  { url: `${BAZA_ES}epg_ripper_PT1.xml.gz`, label: 'epg_ripper_PT1', tags: ['pt'] },
+  { url: `${BAZA_OE}portugal1.xml.gz`, label: 'portugal1.xml.gz', tags: ['pt'] },
+  { url: `${BAZA_ES}epg_ripper_NL1.xml.gz`, label: 'epg_ripper_NL1', tags: ['nl'] },
   { url: `${BAZA_OE}netherlands.xml.gz`, label: 'netherlands.xml.gz', tags: ['nl'] },
+  { url: `${BAZA_OE}netherlands1.xml.gz`, label: 'netherlands1.xml.gz', tags: ['nl'] },
   { url: `${BAZA_OE}belgium.xml.gz`, label: 'belgium.xml.gz', tags: ['be'] },
-  { url: `${BAZA_OE}czech.xml.gz`, label: 'czech.xml.gz', tags: ['cz'] },
-  { url: `${BAZA_OE}slovakia.xml.gz`, label: 'slovakia.xml.gz', tags: ['sk'] },
+  { url: `${BAZA_OE}belgium1.xml.gz`, label: 'belgium1.xml.gz', tags: ['be'] },
+
+  // Srednja, Istočna Europa, Balkan i Turska
+  { url: `${BAZA_ES}epg_ripper_PL1.xml.gz`, label: 'epg_ripper_PL1', tags: ['pl'] },
+  { url: `${BAZA_OE}poland1.xml.gz`, label: 'poland1.xml.gz', tags: ['pl'] },
   { url: `${BAZA_FE}pl.xml.gz`, label: 'free-epg pl', tags: ['pl'] },
-  { url: `${BAZA_FE}al.xml.gz`, label: 'free-epg al', tags: ['al'] },
+  { url: `${BAZA_ES}epg_ripper_CZ1.xml.gz`, label: 'epg_ripper_CZ1', tags: ['cz'] },
+  { url: `${BAZA_OE}czech.xml.gz`, label: 'czech.xml.gz', tags: ['cz'] },
+  { url: `${BAZA_OE}czech1.xml.gz`, label: 'czech1.xml.gz', tags: ['cz'] },
+  { url: `${BAZA_ES}epg_ripper_SK1.xml.gz`, label: 'epg_ripper_SK1', tags: ['sk'] },
+  { url: `${BAZA_OE}slovakia.xml.gz`, label: 'slovakia.xml.gz', tags: ['sk'] },
+  { url: `${BAZA_OE}slovakia1.xml.gz`, label: 'slovakia1.xml.gz', tags: ['sk'] },
+  { url: `${BAZA_ES}epg_ripper_HU1.xml.gz`, label: 'epg_ripper_HU1', tags: ['hu'] },
+  { url: `${BAZA_OE}hungary1.xml.gz`, label: 'hungary1.xml.gz', tags: ['hu'] },
+  { url: `${BAZA_ES}epg_ripper_RO1.xml.gz`, label: 'epg_ripper_RO1', tags: ['ro'] },
+  { url: `${BAZA_OE}romania1.xml.gz`, label: 'romania1.xml.gz', tags: ['ro'] },
+  { url: `${BAZA_ES}epg_ripper_BG1.xml.gz`, label: 'epg_ripper_BG1', tags: ['bg'] },
+  { url: `${BAZA_OE}bulgaria1.xml.gz`, label: 'bulgaria1.xml.gz', tags: ['bg'] },
+  { url: `${BAZA_ES}epg_ripper_GR1.xml.gz`, label: 'epg_ripper_GR1', tags: ['gr'] },
+  { url: `${BAZA_OE}greece1.xml.gz`, label: 'greece1.xml.gz', tags: ['gr'] },
+  { url: `${BAZA_ES}epg_ripper_TR1.xml.gz`, label: 'epg_ripper_TR1', tags: ['tr'] },
+  { url: `${BAZA_OE}turkey1.xml.gz`, label: 'turkey1.xml.gz', tags: ['tr'] },
+  { url: `${BAZA_ES}epg_ripper_UA1.xml.gz`, label: 'epg_ripper_UA1', tags: ['ua'] },
+  { url: `${BAZA_OE}ukraine1.xml.gz`, label: 'ukraine1.xml.gz', tags: ['ua'] },
+  { url: `${BAZA_OE}russia1.xml.gz`, label: 'russia1.xml.gz', tags: ['ru'] },
+
+  // Skandinavija (SE, NO, DK, FI)
+  { url: `${BAZA_ES}epg_ripper_SE1.xml.gz`, label: 'epg_ripper_SE1', tags: ['se'] },
+  { url: `${BAZA_OE}sweden1.xml.gz`, label: 'sweden1.xml.gz', tags: ['se'] },
+  { url: `${BAZA_ES}epg_ripper_NO1.xml.gz`, label: 'epg_ripper_NO1', tags: ['no'] },
+  { url: `${BAZA_OE}norway1.xml.gz`, label: 'norway1.xml.gz', tags: ['no'] },
+  { url: `${BAZA_ES}epg_ripper_DK1.xml.gz`, label: 'epg_ripper_DK1', tags: ['dk'] },
+  { url: `${BAZA_OE}denmark1.xml.gz`, label: 'denmark1.xml.gz', tags: ['dk'] },
+  { url: `${BAZA_ES}epg_ripper_FI1.xml.gz`, label: 'epg_ripper_FI1', tags: ['fi'] },
+  { url: `${BAZA_OE}finland1.xml.gz`, label: 'finland1.xml.gz', tags: ['fi'] },
+
+  // LatAm, MENA & Global FAST kanali
+  { url: `${BAZA_ES}epg_ripper_BR1.xml.gz`, label: 'epg_ripper_BR1', tags: ['br'] },
+  { url: `${BAZA_OE}brazil1.xml.gz`, label: 'brazil1.xml.gz', tags: ['br'] },
+  { url: `${BAZA_ES}epg_ripper_MX1.xml.gz`, label: 'epg_ripper_MX1', tags: ['mx'] },
+  { url: `${BAZA_OE}mexico1.xml.gz`, label: 'mexico1.xml.gz', tags: ['mx'] },
+  { url: `${BAZA_OE}argentina1.xml.gz`, label: 'argentina1.xml.gz', tags: ['ar'] },
+  { url: `${BAZA_ES}epg_ripper_AE1.xml.gz`, label: 'epg_ripper_AE1', tags: ['ae', 'sport'] },
+  { url: `${BAZA_ES}epg_ripper_ZA1.xml.gz`, label: 'epg_ripper_ZA1', tags: ['za', 'sport'] },
+  { url: `${BAZA_ES}epg_ripper_PLEX1.xml.gz`, label: 'epg_ripper_PLEX1', tags: ['us', 'uk'] },
 ];
 
 const EPGPW_JSON_CHANNELS = ['381834'];
@@ -208,6 +287,33 @@ export const SMART_EPG_SYNONYMS: Record<string, string> = {
   arenapremium4: 'arenasport4premium',
   arenapremium5: 'arenasport5premium',
   eurosport: 'eurosport1',
+  eurosport1hr: 'eurosport1',
+  eurosport2hr: 'eurosport2',
+  novacinema1: 'novacinema',
+  novasport: 'novasport1',
+  maxsport1: 'maxsport1hr',
+  maxsport2: 'maxsport2hr',
+  hrt1croatia: 'hrt1',
+  hrt2croatia: 'hrt2',
+  rts1: 'rts1rs',
+  rts2: 'rts2rs',
+  rts3: 'rts3rs',
+  b92: 'b92rs',
+  pink: 'pinktv',
+  pink1: 'pinktv',
+  slovenija1: 'tvslovenija1',
+  slovenija2: 'tvslovenija2',
+  tvslo1: 'tvslovenija1',
+  tvslo2: 'tvslovenija2',
+  pop: 'poptv',
+  kanal_a: 'kanala',
+  skycinema: 'skycinemapremiere',
+  skysportsfootball: 'skysportsfball',
+  skysportspl: 'skysportspremierleague',
+  tntsports1: 'tntsports1uk',
+  tntsports2: 'tntsports2uk',
+  dazn1de: 'dazn1',
+  dazn2de: 'dazn2',
 };
 
 const MAPA_DRZAVA: Record<string, string> = {
@@ -220,22 +326,72 @@ const MAPA_DRZAVA: Record<string, string> = {
   srbija: 'rs',
   me: 'cg',
   si: 'slo',
+  slovenija: 'slo',
+  mkd: 'mk',
+  makedonija: 'mk',
   ger: 'de',
   germany: 'de',
+  deutschland: 'de',
   france: 'fr',
   aut: 'at',
+  austria: 'at',
   sui: 'ch',
+  swiss: 'ch',
   ita: 'it',
+  italy: 'it',
+  esp: 'es',
+  spain: 'es',
+  por: 'pt',
+  portugal: 'pt',
   gb: 'uk',
+  uk: 'uk',
+  ire: 'ie',
+  ireland: 'ie',
   usa: 'us',
+  can: 'ca',
+  canada: 'ca',
+  aus: 'au',
+  australia: 'au',
   netherlands: 'nl',
+  ned: 'nl',
   belgium: 'be',
+  bel: 'be',
   czech: 'cz',
+  cze: 'cz',
   slovakia: 'sk',
+  svk: 'sk',
+  hun: 'hu',
+  hungary: 'hu',
+  rom: 'ro',
+  romania: 'ro',
+  bul: 'bg',
+  bulgaria: 'bg',
+  gre: 'gr',
+  greece: 'gr',
+  tur: 'tr',
+  turkey: 'tr',
   pol: 'pl',
   poland: 'pl',
   alb: 'al',
   albania: 'al',
+  rus: 'ru',
+  russia: 'ru',
+  ukr: 'ua',
+  ukraine: 'ua',
+  swe: 'se',
+  sweden: 'se',
+  nor: 'no',
+  norway: 'no',
+  den: 'dk',
+  denmark: 'dk',
+  fin: 'fi',
+  finland: 'fi',
+  bra: 'br',
+  brazil: 'br',
+  mex: 'mx',
+  mexico: 'mx',
+  arg: 'ar',
+  argentina: 'ar',
 };
 
 const DRZAVE_SET = new Set([
@@ -253,7 +409,10 @@ const DRZAVE_SET = new Set([
   'me',
   'slo',
   'si',
+  'slovenija',
   'mk',
+  'mkd',
+  'makedonija',
   'al',
   'alb',
   'albania',
@@ -262,29 +421,96 @@ const DRZAVE_SET = new Set([
   'de',
   'ger',
   'germany',
+  'deutschland',
   'fr',
   'france',
   'at',
   'aut',
+  'austria',
   'ch',
   'sui',
+  'swiss',
   'it',
   'ita',
+  'italy',
+  'es',
+  'esp',
+  'spain',
+  'pt',
+  'por',
+  'portugal',
   'uk',
   'gb',
+  'ie',
+  'ire',
+  'ireland',
   'us',
   'usa',
+  'ca',
+  'can',
+  'canada',
+  'au',
+  'aus',
+  'australia',
   'nl',
+  'ned',
   'netherlands',
   'be',
+  'bel',
   'belgium',
   'cz',
+  'cze',
   'czech',
   'sk',
+  'svk',
   'slovakia',
+  'hu',
+  'hun',
+  'hungary',
+  'ro',
+  'rom',
+  'romania',
+  'bg',
+  'bul',
+  'bulgaria',
+  'gr',
+  'gre',
+  'greece',
+  'tr',
+  'tur',
+  'turkey',
   'pl',
   'pol',
   'poland',
+  'ru',
+  'rus',
+  'russia',
+  'ua',
+  'ukr',
+  'ukraine',
+  'se',
+  'swe',
+  'sweden',
+  'no',
+  'nor',
+  'norway',
+  'dk',
+  'den',
+  'denmark',
+  'fi',
+  'fin',
+  'finland',
+  'br',
+  'bra',
+  'brazil',
+  'mx',
+  'mex',
+  'mexico',
+  'ar',
+  'arg',
+  'argentina',
+  'ae',
+  'za',
 ]);
 
 const PREFIKSI_SET = new Set([
@@ -403,7 +629,7 @@ export function ocistiKanalKljuc(tekst: string): string {
     .trim();
 
   t = t.replace(
-    /\.(hr|rs|srb|ba|bih|si|slo|de|at|ch|fr|it|uk|nl|be|cz|sk|pl|al|tv|com|net|org|eu|info)$/i,
+    /\.(hr|rs|srb|ba|bih|si|slo|mk|me|de|at|ch|fr|it|uk|nl|be|cz|sk|pl|al|es|pt|hu|ro|bg|gr|tr|ua|ru|se|no|dk|fi|us|ca|au|ie|br|mx|ar|ae|za|tv|com|net|org|eu|info)$/i,
     '',
   );
 
@@ -651,7 +877,7 @@ async function fetchXmltvSourceCached(
 
   const xml = await fetchText(spec.url, 12_000);
   const parsed = buildCompactSourceFromXml(xml, spec.label);
-  if (smartEpgSourceCache.size >= 36) {
+  if (smartEpgSourceCache.size >= 120) {
     const oldest = smartEpgSourceCache.keys().next().value;
     if (oldest) smartEpgSourceCache.delete(oldest);
   }
@@ -820,8 +1046,11 @@ export async function runSmartEpg(params: {
   let usedCache = false;
 
   const processParsedSource = (sourceData: ParsedXmltvSource) => {
-    const matchedMap = new Map<string, { cids: string[]; icon?: string }>();
+    const matchedMap = new Map<string, { cids: string[]; icon?: string; progs: CompactXmltvProg[] }>();
     for (const ch of sourceData.channels) {
+      const progs = sourceData.programmesByChannelLower.get(ch.ecidLower);
+      if (!progs || progs.length === 0) continue;
+
       const pog = new Set<string>();
       for (const ek of ch.keys) {
         const direct = kljucUId.get(ek);
@@ -839,14 +1068,12 @@ export async function runSmartEpg(params: {
       }
       const newCids = Array.from(pog).filter((cid) => !spojeni.has(cid));
       if (newCids.length > 0) {
-        matchedMap.set(ch.ecidLower, { cids: newCids, icon: ch.icon });
+        matchedMap.set(ch.ecidLower, { cids: newCids, icon: ch.icon, progs });
         newCids.forEach((cid) => spojeni.add(cid));
       }
     }
 
-    matchedMap.forEach(({ cids, icon: channelIcon }, ecidLower) => {
-      const progs = sourceData.programmesByChannelLower.get(ecidLower);
-      if (!progs || progs.length === 0) return;
+    matchedMap.forEach(({ cids, icon: channelIcon, progs }) => {
       for (const cid of cids) {
         const meta = channelMetaByCid.get(cid);
         for (const pr of progs) {
@@ -883,9 +1110,9 @@ export async function runSmartEpg(params: {
     }
   }
 
-  // Fetch uncached sources in parallel waves of 5 (matching final3.py ThreadPoolExecutor)
-  const WAVE_SIZE = 5;
-  const TIME_BUDGET_MS = 22_000;
+  // Fetch uncached sources in parallel waves of 6 within extended budget
+  const WAVE_SIZE = 6;
+  const TIME_BUDGET_MS = 28_000;
   for (let i = 0; i < pendingNetworkSources.length; i += WAVE_SIZE) {
     if (spojeni.size >= sviKanali.size) break;
     if (Date.now() - startedAt > TIME_BUDGET_MS && sourcesSucceeded > 0) break;

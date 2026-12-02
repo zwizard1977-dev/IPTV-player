@@ -106,7 +106,7 @@ export function EpgGuideView({
 
       const best = selectBestEpgForChannel(ch, epgIndex);
       if (best.programs.length > 0 && best.sourceId) {
-        const chIdInEpg = best.programs[0].channelId.toLowerCase();
+        const chIdInEpg = (best.programs[0]?.channelId || '').toLowerCase();
         matchedEpgChannelKeys.add(`${best.sourceId}::${chIdInEpg}`);
       }
 
@@ -116,7 +116,7 @@ export function EpgGuideView({
         best.programs.find((p) => Boolean(p.channelIcon))?.channelIcon;
       rows.push({
         key: ch.id,
-        label: ch.name,
+        label: ch.name || '',
         piconRaw,
         channelObj: ch,
         programs: currentOrUpcoming.length > 0 ? currentOrUpcoming : best.programs,
@@ -140,10 +140,12 @@ export function EpgGuideView({
     const primaryIds = new Set(epgSources.filter((s) => s.isPrimary).map((s) => s.id));
 
     for (const prog of epgPrograms) {
+      if (!prog || typeof prog !== 'object') continue;
       const srcId = prog.epgSourceId || 'default';
       if (disabledIds.has(srcId)) continue;
       if (prog.stopMs < nowCutoff) continue;
-      const key = `${srcId}::${prog.channelId.toLowerCase()}`;
+      const progChanId = typeof prog.channelId === 'string' ? prog.channelId : '';
+      const key = `${srcId}::${progChanId.toLowerCase()}`;
       if (matchedEpgChannelKeys.has(key)) continue;
       const existing = unmatchedBuckets.get(key);
       if (existing) {
@@ -153,7 +155,7 @@ export function EpgGuideView({
         }
       } else {
         unmatchedBuckets.set(key, {
-          label: prog.channelName || prog.channelId,
+          label: prog.channelName || progChanId || 'Nepoznat kanal',
           piconRaw: prog.channelIcon,
           sourceName: prog.epgSourceName || null,
           isPrimary: primaryIds.has(srcId),

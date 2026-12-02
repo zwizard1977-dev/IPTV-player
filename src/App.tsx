@@ -58,6 +58,7 @@ import {
   verifyPlaylistPin,
 } from './utils/crypto';
 import {
+  detectContentType,
   getPublicTestPlaylistAndEpg,
   isAdultContent,
   parseM3uClient,
@@ -95,6 +96,7 @@ const STORAGE_KEYS = {
   pinCheck: 'sv_iptv_pin_check_v1',
   playlistPin: 'sv_iptv_playlist_pin_v1',
   selectedSource: 'sv_iptv_selected_source_v1',
+  lastLiveChannel: 'sv_iptv_last_live_channel_v1',
   deviceIdentity: 'wizard_device_identity_v1',
 };
 
@@ -136,16 +138,29 @@ const THEME_CYCLE_ORDER: UiThemeId[] = [
   'dark_studio',
   'oled_cinema',
   'emerald_tv',
+  'ocean_blue',
+  'warm_orange',
+  'amber_gold',
 ];
 
 const THEME_META_COLORS: Record<UiThemeId, string> = {
   dark_studio: '#070B12',
   oled_cinema: '#000000',
   emerald_tv: '#050F0C',
+  ocean_blue: '#041633',
+  warm_orange: '#241004',
+  amber_gold: '#211A03',
 };
 
 function sanitizeUiTheme(raw: unknown): UiThemeId {
-  if (raw === 'oled_cinema' || raw === 'emerald_tv' || raw === 'dark_studio') {
+  if (
+    raw === 'oled_cinema' ||
+    raw === 'emerald_tv' ||
+    raw === 'dark_studio' ||
+    raw === 'ocean_blue' ||
+    raw === 'warm_orange' ||
+    raw === 'amber_gold'
+  ) {
     return raw;
   }
   return 'dark_studio';
@@ -247,10 +262,31 @@ function loadOrCreateDeviceIdentity(): DeviceIdentity {
   return fresh;
 }
 
+interface LastLiveMemory {
+  globalId?: string;
+  bySource: Record<string, string>;
+}
+
+function isLiveChannelItem(ch: Channel | null | undefined): boolean {
+  if (!ch || typeof ch !== 'object') return false;
+  const kind = ch.contentType || detectContentType(ch.group, ch.url, ch.name);
+  return kind === 'live';
+}
+
 function readLocalJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || parsed === undefined) return fallback;
+    if (Array.isArray(fallback)) {
+      if (!Array.isArray(parsed)) return fallback;
+      return parsed.filter((item) => item !== null && item !== undefined) as unknown as T;
+    }
+    if (typeof fallback === 'object') {
+      if (typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
+    }
+    return parsed as T;
   } catch {
     return fallback;
   }
@@ -425,6 +461,88 @@ function WizardIptvApp() {
   const hasAutoRefreshedOnStartRef = useRef(false);
   const hasHydratedEpgOnStartRef = useRef(false);
   const loadedSourceIdsRef = useRef<Set<string>>(new Set());
+  const lastLiveMemoryRef = useRef<LastLiveMemory>(
+    readLocalJson<LastLiveMemory>(STORAGE_KEYS.lastLiveChannel, { bySource: {} }),
+  );
+
+  const rememberLiveChannel = useCallback((ch: Channel) => {
+    if (!isLiveChannelItem(ch)) return;
+    const current = lastLiveMemoryRef.current || { bySource: {} };
+    const next: LastLiveMemory = {
+      globalId: ch.id,
+      bySource: {
+        ...(current.bySource || {}),
+        [ch.sourceId]: ch.id,
+      },
+    };
+    lastLiveMemoryRef.current = next;
+    writeLocalJsonSafe(STORAGE_KEYS.lastLiveChannel, next, 20_000);
+  }, []);
+
+  const handleSelectChannel = useCallback(
+    (ch: Channel) => {
+      if (isLiveChannelItem(ch)) {
+        rememberLiveChannel(ch);
+      }
+      setActiveChannel(ch);
+    },
+    [rememberLiveChannel],
+  );
+
+  const pickPreferredLiveChannel = useCallback(
+    (pool: Channel[], sourceIdScope: string): Channel | null => {
+      if (pool.length === 0) return null;
+      const mem = lastLiveMemoryRef.current;
+      const liveOnly = pool.filter((c) => isLiveChannelItem(c));
+      const searchPool = liveOnly.length > 0 ? liveOnly : pool;
+
+      if (mem) {
+        if (sourceIdScope !== 'all') {
+          const perSourceId = mem.bySource?.[sourceIdScope];
+          if (perSourceId) {
+            const hit = searchPool.find((c) => c.id === perSourceId);
+            if (hit) return hit;
+          }
+        }
+        if (mem.globalId) {
+          const globalHit = searchPool.find((c) => c.id === mem.globalId);
+          if (globalHit) return globalHit;
+        }
+      }
+      return searchPool[0] || null;
+    },
+    [],
+  );
+
+  const handleSwitchTab = useCallback(
+    (nextTab: AppTab) => {
+      setActiveTab(nextTab);
+      if (nextTab === 'vod' || nextTab === 'series') {
+        setCatalogResetSignal((n) => n + 1);
+        return;
+      }
+      if (nextTab === 'live') {
+        const isAllowed = (c: Channel) => {
+          const src = sourcesRef.current.find((s) => s.id === c.sourceId);
+          if (src?.isLocked && !unlockedSourceIdsRef.current.includes(src.id)) return false;
+          if (settingsRef.current.hideAdultContent) {
+            if (src && isAdultContent(src.name, '', src.url)) return false;
+            if (isAdultContent(c.name, c.group, c.url)) return false;
+          }
+          return true;
+        };
+        const sid = selectedSourceIdRef.current;
+        const pool = channelsRef.current.filter(
+          (c) => (sid === 'all' || c.sourceId === sid) && isAllowed(c),
+        );
+        const restored = pickPreferredLiveChannel(pool, sid);
+        if (restored) {
+          setActiveChannel(restored);
+        }
+      }
+    },
+    [pickPreferredLiveChannel],
+  );
 
   useEffect(() => {
     writeLocalJsonSafe(STORAGE_KEYS.selectedSource, selectedSourceId, 2_000);
@@ -521,7 +639,7 @@ function WizardIptvApp() {
     }
   }, [playlistPinConfig]);
 
-  // Select first unlocked & allowed channel matching selected source
+  // Select preferred live or allowed channel matching selected source
   useEffect(() => {
     if (channels.length === 0) return;
     const isHiddenAdult = (c: Channel) => {
@@ -541,11 +659,16 @@ function WizardIptvApp() {
     }
 
     if (selectedSourceId === 'all') {
-      if (!activeChannel) {
-        const firstAllowed = channels.find(
+      const needsLiveRestore =
+        !activeChannel || (activeTab === 'live' && !isLiveChannelItem(activeChannel));
+      if (needsLiveRestore) {
+        const allowed = channels.filter(
           (c) => !isLocked(c.sourceId) && !isHiddenAdult(c),
         );
-        if (firstAllowed) setActiveChannel(firstAllowed);
+        const preferred = pickPreferredLiveChannel(allowed, 'all');
+        if (preferred && preferred.id !== activeChannel?.id) {
+          setActiveChannel(preferred);
+        }
       }
       return;
     }
@@ -556,10 +679,26 @@ function WizardIptvApp() {
     const matching = channels.filter(
       (c) => c.sourceId === selectedSourceId && !isHiddenAdult(c),
     );
-    if (matching.length > 0 && (!activeChannel || activeChannel.sourceId !== selectedSourceId)) {
-      setActiveChannel(matching[0]);
+    const needsSourceRestore =
+      !activeChannel ||
+      activeChannel.sourceId !== selectedSourceId ||
+      (activeTab === 'live' && !isLiveChannelItem(activeChannel));
+    if (matching.length > 0 && needsSourceRestore) {
+      const preferred = pickPreferredLiveChannel(matching, selectedSourceId);
+      if (preferred && preferred.id !== activeChannel?.id) {
+        setActiveChannel(preferred);
+      }
     }
-  }, [activeChannel, channels, selectedSourceId, settings.hideAdultContent, sources, unlockedSourceIds]);
+  }, [
+    activeChannel,
+    activeTab,
+    channels,
+    pickPreferredLiveChannel,
+    selectedSourceId,
+    settings.hideAdultContent,
+    sources,
+    unlockedSourceIds,
+  ]);
 
   const upsertProgramsForEpgSource = useCallback(
     (epgSourceId: string, incoming: EpgProgram[]) => {
@@ -854,7 +993,7 @@ function WizardIptvApp() {
       smartEpgInFlightRef.current = true;
       setIsLoadingEpg(true);
       const smartId = 'epg_smart_auto';
-      const smartName = 'Pametni Auto-EPG (30+ izvora)';
+      const smartName = 'Pametni Auto-EPG (75+ izvora)';
 
       try {
         const res = await fetch('/api/iptv/smart-epg', {
@@ -1205,7 +1344,8 @@ function WizardIptvApp() {
 
       const existingForSource = channelsRef.current.filter((c) => c.sourceId === sourceId);
       if (existingForSource.length > 0) {
-        setActiveChannel(existingForSource[0]);
+        const preferred = pickPreferredLiveChannel(existingForSource, sourceId);
+        setActiveChannel(preferred || existingForSource[0]);
       } else {
         setActiveChannel(null);
       }
@@ -1311,7 +1451,7 @@ function WizardIptvApp() {
       if (target) {
         const existing = channelsRef.current.filter((c) => c.sourceId === sourceId);
         if (existing.length > 0) {
-          setActiveChannel(existing[0]);
+          setActiveChannel(pickPreferredLiveChannel(existing, sourceId) || existing[0]);
           if (target.epgUrl && /^https?:\/\//i.test(target.epgUrl)) {
             ensurePlaylistPrimaryEpg(target.epgUrl, target.name, target.id, false, existing).catch(
               () => {},
@@ -2163,11 +2303,11 @@ function WizardIptvApp() {
         <div className="w-full max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-3 sm:gap-4">
           <button
             type="button"
-            onClick={() => setActiveTab('live')}
+            onClick={() => handleSwitchTab('live')}
             className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left hover:opacity-90 transition-opacity"
           >
             <span className="w-7 h-7 rounded-lg sv-btn-tab-active flex items-center justify-center">
-              <Tv className="w-4 h-4 text-white" />
+              <Tv className="w-4 h-4" />
             </span>
             <span>Wizard IPTV</span>
           </button>
@@ -2183,12 +2323,7 @@ function WizardIptvApp() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    if (item.id === 'vod' || item.id === 'series') {
-                      setCatalogResetSignal((n) => n + 1);
-                    }
-                  }}
+                  onClick={() => handleSwitchTab(item.id)}
                   className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs lg:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
                     isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
                   }`}
@@ -2222,12 +2357,7 @@ function WizardIptvApp() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setActiveTab(item.id);
-                  if (item.id === 'vod' || item.id === 'series') {
-                    setCatalogResetSignal((n) => n + 1);
-                  }
-                }}
+                onClick={() => handleSwitchTab(item.id)}
                 className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 min-h-[36px] rounded-xl whitespace-nowrap shrink-0 ${
                   isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
                 }`}
@@ -2271,7 +2401,7 @@ function WizardIptvApp() {
                 runRefreshSources(false, sid).catch(() => {});
               }
             }}
-            onSelectChannel={setActiveChannel}
+            onSelectChannel={handleSelectChannel}
             onToggleFavorite={(chId) =>
               setFavorites((prev) =>
                 prev.includes(chId) ? prev.filter((id) => id !== chId) : [...prev, chId],
@@ -2290,7 +2420,7 @@ function WizardIptvApp() {
               handleUpdateSettings({ uiTheme: nextTheme });
             }}
             onLoadTestStreams={handleLoadTestStreams}
-            onOpenSourcesTab={() => setActiveTab('sources')}
+            onOpenSourcesTab={() => handleSwitchTab('sources')}
           />
         )}
 
@@ -2357,8 +2487,8 @@ function WizardIptvApp() {
               upsertProgramsForEpgSource(fileEpgId, parsed);
             }}
             onTuneChannel={(ch) => {
-              setActiveChannel(ch);
-              setActiveTab('live');
+              handleSelectChannel(ch);
+              handleSwitchTab('live');
             }}
           />
         )}

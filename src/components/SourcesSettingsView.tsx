@@ -156,6 +156,30 @@ const UI_THEME_OPTIONS: Array<{
     surfaceHex: '#0C1B17',
     accentHex: '#059669',
   },
+  {
+    id: 'ocean_blue',
+    label: 'Plava Arena',
+    desc: 'Duboka plava pozadina',
+    bgHex: '#041633',
+    surfaceHex: '#0A224A',
+    accentHex: '#0284C7',
+  },
+  {
+    id: 'warm_orange',
+    label: 'Narančasta Kino',
+    desc: 'Topla narančasta pozadina',
+    bgHex: '#241004',
+    surfaceHex: '#321708',
+    accentHex: '#EA580C',
+  },
+  {
+    id: 'amber_gold',
+    label: 'Žuta Zlatna',
+    desc: 'Zlatno-žuta pozadina',
+    bgHex: '#211A03',
+    surfaceHex: '#2E2506',
+    accentHex: '#EAB308',
+  },
 ];
 
 function formatConnectionsMeta(src: PlaylistSource): string {
@@ -1486,10 +1510,10 @@ export function SourcesSettingsView({
                 Izgled sučelja i tema
               </h2>
             </div>
-            <span className="text-xs sv-text-muted">3 teme</span>
+            <span className="text-xs sv-text-muted">{UI_THEME_OPTIONS.length} tema</span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
             {UI_THEME_OPTIONS.map((themeOpt) => {
               const isSelected = settings.uiTheme === themeOpt.id;
               return (

@@ -171,6 +171,12 @@ export function LiveTvView({
     program: EpgProgram;
   } | null>(null);
   const leftEpgCardRef = useRef<HTMLDivElement | null>(null);
+  const channelListRef = useRef<HTMLDivElement | null>(null);
+  const prevModeRef = useRef<'live' | 'vod' | 'series'>(mode);
+  const liveGroupRef = useRef<string | null>('Sve');
+  const liveSearchRef = useRef<string>('');
+  const liveScrollTopRef = useRef<number>(0);
+  const pendingLiveRestoreRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (mode !== 'live' || !activeChannel) {
@@ -406,6 +412,34 @@ export function LiveTvView({
     [favoritesSet, scopeChannels],
   );
 
+  // Track Live TV category & search separately so VOD/Series browsing doesn't lose Live TV position
+  useEffect(() => {
+    if (mode === 'live') {
+      liveGroupRef.current = openedGroup;
+      liveSearchRef.current = search;
+    }
+  }, [mode, openedGroup, search]);
+
+  useEffect(() => {
+    const prevMode = prevModeRef.current;
+    if (prevMode === mode) return;
+    if (prevMode === 'live') {
+      if (channelListRef.current) {
+        liveScrollTopRef.current = channelListRef.current.scrollTop;
+      }
+      setOpenedGroup('Sve');
+      setSearch('');
+    } else if (mode === 'live') {
+      pendingLiveRestoreRef.current = true;
+      setOpenedGroup(liveGroupRef.current ?? 'Sve');
+      setSearch(liveSearchRef.current ?? '');
+    } else {
+      setOpenedGroup('Sve');
+      setSearch('');
+    }
+    prevModeRef.current = mode;
+  }, [mode]);
+
   const activeOpenedGroup = useMemo(() => {
     if (!openedGroup) return null;
     if (groups.list.includes(openedGroup)) return openedGroup;
@@ -413,7 +447,7 @@ export function LiveTvView({
   }, [groups.list, openedGroup]);
 
   useEffect(() => {
-    setVisibleCount(80);
+    setVisibleCount((prev) => (mode === 'live' ? Math.max(80, prev) : 80));
   }, [activeOpenedGroup, mode, search, selectedSourceId]);
 
   const filteredChannels = useMemo(() => {
@@ -433,10 +467,52 @@ export function LiveTvView({
     });
   }, [activeOpenedGroup, favoritesSet, scopeChannels, search]);
 
+  // Automatically expand rendered slice if active live channel is further down the list
+  useEffect(() => {
+    if (mode !== 'live' || !activeChannel) return;
+    const activeIdx = filteredChannels.findIndex((c) => c.id === activeChannel.id);
+    if (activeIdx >= 0 && activeIdx >= visibleCount) {
+      setVisibleCount(Math.max(80, activeIdx + 30));
+    }
+  }, [activeChannel, filteredChannels, mode, visibleCount]);
+
   const visibleChannels = useMemo(
     () => filteredChannels.slice(0, visibleCount),
     [filteredChannels, visibleCount],
   );
+
+  // Restore scroll position & scroll active live channel into view when returning from VOD/Series or on load
+  useEffect(() => {
+    if (mode !== 'live' || !activeChannel) return;
+    const container = channelListRef.current;
+    if (!container) return;
+
+    const activeIdx = filteredChannels.findIndex((c) => c.id === activeChannel.id);
+    if (activeIdx >= 0 && activeIdx >= visibleCount) return;
+
+    const raf1 = window.requestAnimationFrame(() => {
+      const el = channelListRef.current;
+      if (!el) return;
+      if (pendingLiveRestoreRef.current && liveScrollTopRef.current > 0) {
+        el.scrollTop = liveScrollTopRef.current;
+      }
+      const selectedRow = el.querySelector(
+        '[data-channel-row="true"][data-selected="true"]',
+      ) as HTMLElement | null;
+      if (selectedRow) {
+        const containerRect = el.getBoundingClientRect();
+        const rowRect = selectedRow.getBoundingClientRect();
+        const outOfView =
+          rowRect.top < containerRect.top || rowRect.bottom > containerRect.bottom;
+        if (outOfView || !pendingLiveRestoreRef.current) {
+          selectedRow.scrollIntoView({ block: 'center', behavior: 'auto' });
+        }
+      }
+      pendingLiveRestoreRef.current = false;
+    });
+
+    return () => window.cancelAnimationFrame(raf1);
+  }, [activeChannel?.id, filteredChannels.length, mode, visibleCount]);
 
   const epgIndex = useMemo(
     () => buildEpgIndex(epgPrograms, epgSources),
@@ -658,6 +734,9 @@ export function LiveTvView({
     dark_studio: 'Studio',
     oled_cinema: 'OLED',
     emerald_tv: 'TV Zelena',
+    ocean_blue: 'Plava',
+    warm_orange: 'Narančasta',
+    amber_gold: 'Žuta',
   };
 
   const resolveThumbForChannel = (ch: Channel) => {
@@ -748,10 +827,10 @@ export function LiveTvView({
       >
         <span className="truncate">{group}</span>
         <span className="inline-flex items-center gap-1.5 shrink-0 tabular-nums text-xs">
-          <span className={isOpen ? 'text-white/85' : 'sv-text-muted'}>{count}</span>
+          <span className={isOpen ? 'opacity-90' : 'sv-text-muted'}>{count}</span>
           <ChevronRight
             className={`w-3.5 h-3.5 transition-transform ${
-              isOpen ? 'text-white translate-x-0.5' : 'sv-text-muted'
+              isOpen ? 'translate-x-0.5' : 'sv-text-muted'
             }`}
           />
         </span>
@@ -1121,7 +1200,15 @@ export function LiveTvView({
               </div>
             </div>
 
-            <div className="overflow-y-auto divide-y divide-slate-800/70 flex-1">
+            <div
+              ref={channelListRef}
+              onScroll={(e) => {
+                if (mode === 'live') {
+                  liveScrollTopRef.current = e.currentTarget.scrollTop;
+                }
+              }}
+              className="overflow-y-auto divide-y divide-slate-800/70 flex-1"
+            >
               {filteredChannels.length === 0 ? (
                 <div className="p-6 text-center space-y-3">
                   <p className="text-sm sv-text-muted leading-relaxed">

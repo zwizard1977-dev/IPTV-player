@@ -156,8 +156,11 @@ export function buildEpgIndex(programs: EpgProgram[], epgSources: EpgSource[]): 
     if (!srcMeta && hasAnySourceMeta && !epgSources.some((s) => s.enabled)) continue;
     const srcId = rawSrcId;
 
-    const idLower = prog.channelId.trim().toLowerCase();
-    const nameLower = (prog.channelName || '').trim().toLowerCase();
+    if (!prog || typeof prog !== 'object') continue;
+    const rawChannelId = typeof prog.channelId === 'string' ? prog.channelId : '';
+    const rawChannelName = typeof prog.channelName === 'string' ? prog.channelName : '';
+    const idLower = rawChannelId.trim().toLowerCase();
+    const nameLower = rawChannelName.trim().toLowerCase();
 
     if (idLower) {
       pushBucket(byChannelIdLower, idLower, srcId, prog);
@@ -166,13 +169,13 @@ export function buildEpgIndex(programs: EpgProgram[], epgSources: EpgSource[]): 
       pushBucket(byChannelNameLower, nameLower, srcId, prog);
     }
 
-    const strictId = normalizeChannelMatchKey(prog.channelId, false);
-    const strictName = normalizeChannelMatchKey(prog.channelName || '', false);
+    const strictId = normalizeChannelMatchKey(rawChannelId, false);
+    const strictName = normalizeChannelMatchKey(rawChannelName, false);
     if (strictId) pushBucket(byNormStrict, strictId, srcId, prog);
     if (strictName && strictName !== strictId) pushBucket(byNormStrict, strictName, srcId, prog);
 
-    const looseId = normalizeChannelMatchKey(prog.channelId, true);
-    const looseName = normalizeChannelMatchKey(prog.channelName || '', true);
+    const looseId = normalizeChannelMatchKey(rawChannelId, true);
+    const looseName = normalizeChannelMatchKey(rawChannelName, true);
     if (looseId) pushBucket(byNormLoose, looseId, srcId, prog);
     if (looseName && looseName !== looseId) pushBucket(byNormLoose, looseName, srcId, prog);
 
@@ -245,7 +248,7 @@ export function getEpgPiconForChannel(
   if (!channel) return undefined;
   const tvgIdLower = (channel.tvgId || '').trim().toLowerCase();
   const tvgNameLower = (channel.tvgName || '').trim().toLowerCase();
-  const nameLower = channel.name.trim().toLowerCase();
+  const nameLower = (channel.name || '').trim().toLowerCase();
 
   if (tvgIdLower) {
     const byId =
@@ -346,7 +349,7 @@ export function selectBestEpgForChannel(
 
   const tvgIdLower = (channel.tvgId || '').trim().toLowerCase();
   const tvgNameLower = (channel.tvgName || '').trim().toLowerCase();
-  const nameLower = channel.name.trim().toLowerCase();
+  const nameLower = (channel.name || '').trim().toLowerCase();
 
   // Tier 3: Exact tvgId match
   if (tvgIdLower) {

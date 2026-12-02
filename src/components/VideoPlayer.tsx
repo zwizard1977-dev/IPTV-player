@@ -77,14 +77,18 @@ const PLAYER_ENGINE_META: Record<
 
 let shakaPolyfillsInstalled = false;
 
-mpegts.LoggingControl.applyConfig({
-  enableAll: false,
-  enableDebug: false,
-  enableVerbose: false,
-  enableInfo: false,
-  enableWarn: false,
-  enableError: false,
-});
+try {
+  mpegts?.LoggingControl?.applyConfig?.({
+    enableAll: false,
+    enableDebug: false,
+    enableVerbose: false,
+    enableInfo: false,
+    enableWarn: false,
+    enableError: false,
+  });
+} catch {
+  // ignore mpegts logging init issues in constrained browsers
+}
 
 interface SeriesEpisode {
   id: string;
@@ -527,16 +531,26 @@ export function VideoPlayer({
       return;
     }
 
-    const handle = attachVideoUpscaler(
-      video,
-      canvas,
-      activeUpscaleMode,
-      setUpscalerDrawing,
-    );
-    upscalerRef.current = handle;
+    let handle: VideoUpscalerHandle | null = null;
+    try {
+      handle = attachVideoUpscaler(
+        video,
+        canvas,
+        activeUpscaleMode,
+        setUpscalerDrawing,
+      );
+      upscalerRef.current = handle;
+    } catch {
+      upscalerRef.current = null;
+      setUpscalerDrawing(false);
+    }
 
     return () => {
-      handle.destroy();
+      try {
+        handle?.destroy();
+      } catch {
+        // ignore cleanup errors
+      }
       if (upscalerRef.current === handle) {
         upscalerRef.current = null;
       }

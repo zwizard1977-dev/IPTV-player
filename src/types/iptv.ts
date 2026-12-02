@@ -2,7 +2,13 @@ export type StreamFormat = 'auto' | 'm3u8' | 'ts' | 'dash' | 'rtsp' | 'mp4' | 'm
 export type PlayerEngine = 'media3_exoplayer' | 'media_kit' | 'vlc';
 export type DecoderMode = 'auto' | 'hw' | 'hw_plus' | 'sw';
 export type VideoUpscaleMode = 'cas' | 'cinema' | 'sharp' | 'off';
-export type UiThemeId = 'dark_studio' | 'oled_cinema' | 'emerald_tv';
+export type UiThemeId =
+  | 'dark_studio'
+  | 'oled_cinema'
+  | 'emerald_tv'
+  | 'ocean_blue'
+  | 'warm_orange'
+  | 'amber_gold';
 export type PlaylistSourceType = 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
 export type AppTab = 'live' | 'vod' | 'series' | 'epg' | 'sources' | 'vault';
 

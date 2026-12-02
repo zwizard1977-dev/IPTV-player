@@ -25,8 +25,14 @@ export class ErrorBoundary extends React.Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-4">
+        <div
+          className="min-h-screen bg-[#0B0F17] text-slate-100 flex items-center justify-center p-6"
+          style={{ backgroundColor: '#0B0F17', color: '#F1F5F9', minHeight: '100vh' }}
+        >
+          <div
+            className="max-w-lg w-full bg-[#121824] border border-slate-800 rounded-xl p-6 space-y-4"
+            style={{ backgroundColor: '#121824', borderColor: '#1E293B' }}
+          >
             <div className="flex items-center gap-3 text-red-400">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h2 className="text-lg font-semibold text-slate-100">
@@ -51,6 +57,7 @@ export class ErrorBoundary extends React.Component<
                   try {
                     localStorage.removeItem('sv_iptv_channels_v1');
                     localStorage.removeItem('sv_iptv_epg_v1');
+                    localStorage.removeItem('sv_iptv_last_live_channel_v1');
                   } catch {
                     // ignore storage errors
                   }
