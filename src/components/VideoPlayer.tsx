@@ -1834,8 +1834,32 @@ export function VideoPlayer({
         triggerOsd();
       }
     };
+    const onTvKey = (ev: Event) => {
+      const key = (ev as CustomEvent<{ key?: string }>).detail?.key;
+      if (!key) return;
+      if (key === 'play_pause' || key === 'play' || key === 'pause') {
+        togglePlay();
+        triggerOsd();
+      } else if (key === 'channel_up') {
+        if (onPreviousChannel) {
+          onPreviousChannel();
+          triggerOsd(5500);
+        }
+      } else if (key === 'channel_down') {
+        if (onNextChannel) {
+          onNextChannel();
+          triggerOsd(5500);
+        }
+      } else if (key === 'info') {
+        triggerOsd(5500);
+      }
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('wizard-tv-key', onTvKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('wizard-tv-key', onTvKey);
+    };
   });
 
   const downloadVlcM3u = () => {

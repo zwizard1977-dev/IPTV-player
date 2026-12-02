@@ -2,26 +2,131 @@
 <html lang="hr" class="dark" data-theme="dark_studio">
   <head>
     <script>
-  (function() {
-    var API_BASE = "https://wizardiptv-player.onrender.com";
+      (function () {
+        var host = (window.location && window.location.hostname) || '';
+        var proto = (window.location && window.location.protocol) || '';
+        var isStaticFirebaseHost =
+          /\.web\.app$/i.test(host) || /\.firebaseapp\.com$/i.test(host);
+        var isPackagedAppHost =
+          host === 'appassets.androidplatform.net' ||
+          proto === 'capacitor:' ||
+          proto === 'file:' ||
+          Boolean(window.WizardAndroidTV);
 
-    var origFetch = window.fetch;
-    window.fetch = function(input, init) {
-      if (typeof input === 'string' && input.startsWith('/api/')) {
-        input = API_BASE + input;
-      }
-      return origFetch.call(this, input, init);
-    };
+        var DEFAULT_API_BASE = 'https://wizardiptv-player.onrender.com';
+        var STORAGE_KEY = 'wizard_api_base_v1';
 
-    var origSetAttr = Element.prototype.setAttribute;
-    Element.prototype.setAttribute = function(name, value) {
-      if ((name === 'src' || name === 'href') && typeof value === 'string' && value.startsWith('/api/')) {
-        value = API_BASE + value;
-      }
-      return origSetAttr.call(this, name, value);
-    };
-  })();
-</script>
+        function sanitizeApiBase(raw) {
+          if (!raw || typeof raw !== 'string') return '';
+          var trimmed = raw.trim().replace(/\/+$/, '');
+          if (!/^https?:\/\//i.test(trimmed)) return '';
+          return trimmed;
+        }
+
+        function getConfiguredApiBase() {
+          try {
+            if (window.WizardAndroidTV && typeof window.WizardAndroidTV.getBackendUrl === 'function') {
+              var nativeUrl = sanitizeApiBase(window.WizardAndroidTV.getBackendUrl());
+              if (nativeUrl) return nativeUrl;
+            }
+          } catch (_) {}
+          try {
+            var stored = sanitizeApiBase(window.localStorage.getItem(STORAGE_KEY));
+            if (stored) return stored;
+          } catch (_) {}
+          return DEFAULT_API_BASE;
+        }
+
+        var useExternalApi = isStaticFirebaseHost || isPackagedAppHost;
+        window.__WIZARD_IS_PACKAGED_TV__ = Boolean(isPackagedAppHost);
+        window.__WIZARD_GET_API_BASE__ = function () {
+          return useExternalApi ? getConfiguredApiBase() : '';
+        };
+        window.__WIZARD_SET_API_BASE__ = function (nextUrl) {
+          var clean = sanitizeApiBase(nextUrl);
+          try {
+            if (clean) {
+              window.localStorage.setItem(STORAGE_KEY, clean);
+            } else {
+              window.localStorage.removeItem(STORAGE_KEY);
+            }
+          } catch (_) {}
+          try {
+            if (window.WizardAndroidTV && typeof window.WizardAndroidTV.setBackendUrl === 'function') {
+              window.WizardAndroidTV.setBackendUrl(clean || '');
+            }
+          } catch (_) {}
+          return clean || DEFAULT_API_BASE;
+        };
+
+        if (!useExternalApi) return;
+
+        function rewriteApiUrl(val) {
+          if (typeof val === 'string' && val.startsWith('/api/')) {
+            return getConfiguredApiBase() + val;
+          }
+          return val;
+        }
+
+        var origFetch = window.fetch;
+        window.fetch = function (input, init) {
+          if (typeof input === 'string') {
+            input = rewriteApiUrl(input);
+          } else if (input && typeof Request !== 'undefined' && input instanceof Request) {
+            try {
+              var parsedUrl = new URL(input.url);
+              if (
+                parsedUrl.origin === window.location.origin &&
+                parsedUrl.pathname.startsWith('/api/')
+              ) {
+                input = new Request(
+                  getConfiguredApiBase() + parsedUrl.pathname + parsedUrl.search,
+                  input
+                );
+              }
+            } catch (_) {}
+          }
+          return origFetch.call(this, input, init);
+        };
+
+        if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype.open) {
+          var origXhrOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function (method, url) {
+            if (typeof url === 'string' && url.startsWith('/api/')) {
+              arguments[1] = rewriteApiUrl(url);
+            }
+            return origXhrOpen.apply(this, arguments);
+          };
+        }
+
+        var origSetAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+          if ((name === 'src' || name === 'href') && typeof value === 'string') {
+            value = rewriteApiUrl(value);
+          }
+          return origSetAttr.call(this, name, value);
+        };
+
+        function patchSrcProp(proto) {
+          if (!proto) return;
+          var desc = Object.getOwnPropertyDescriptor(proto, 'src');
+          if (desc && desc.set && desc.get && desc.configurable) {
+            Object.defineProperty(proto, 'src', {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: function () {
+                return desc.get.call(this);
+              },
+              set: function (value) {
+                return desc.set.call(this, typeof value === 'string' ? rewriteApiUrl(value) : value);
+              },
+            });
+          }
+        }
+        patchSrcProp(typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype);
+        patchSrcProp(typeof HTMLImageElement !== 'undefined' && HTMLImageElement.prototype);
+      })();
+    </script>
 
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />

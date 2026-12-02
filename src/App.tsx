@@ -561,6 +561,35 @@ function WizardIptvApp() {
   }, [settings.tvRemoteMode, settings.uiTheme]);
 
   useEffect(() => {
+    const win = window as Window & {
+      __wizardHandleTvBack?: () => boolean;
+    };
+    win.__wizardHandleTvBack = () => {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+        return true;
+      }
+      if (activeTab !== 'live') {
+        handleSwitchTab('live');
+        return true;
+      }
+      return false;
+    };
+
+    const onTvKey = (ev: Event) => {
+      const key = (ev as CustomEvent<{ key?: string }>).detail?.key;
+      if (key === 'menu') {
+        handleSwitchTab(activeTab === 'sources' ? 'live' : 'sources');
+      }
+    };
+    window.addEventListener('wizard-tv-key', onTvKey);
+    return () => {
+      delete win.__wizardHandleTvBack;
+      window.removeEventListener('wizard-tv-key', onTvKey);
+    };
+  }, [activeTab, handleSwitchTab]);
+
+  useEffect(() => {
     if (sources.length === 0) {
       if (selectedSourceId !== 'all') setSelectedSourceId('all');
       return;

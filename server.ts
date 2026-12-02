@@ -142,12 +142,31 @@ async function safeFetch(
   return response;
 }
 
-async function readTextWithLimit(response: Response): Promise<string> {
+async function readTextWithLimit(response: Response, bodyTimeoutMs = 25000): Promise<string> {
   const contentLength = response.headers.get('content-length');
   if (contentLength && Number(contentLength) > MAX_TEXT_BYTES) {
     throw new Error('Odgovor poslužitelja prelazi ograničenje od 45 MB.');
   }
-  const rawBuffer = Buffer.from(await response.arrayBuffer());
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let arrayBuf: ArrayBuffer;
+  try {
+    arrayBuf = await Promise.race([
+      response.arrayBuffer(),
+      new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => {
+          try {
+            void response.body?.cancel();
+          } catch {
+            // ignore cancel failure
+          }
+          reject(new Error('Prekoračeno vrijeme preuzimanja sadržaja s poslužitelja.'));
+        }, bodyTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+  const rawBuffer = Buffer.from(arrayBuf);
   if (rawBuffer.byteLength > MAX_TEXT_BYTES) {
     throw new Error('Odgovor poslužitelja prelazi ograničenje od 45 MB.');
   }
@@ -695,13 +714,24 @@ function extractXtreamAccountInfo(userInfo?: Record<string, unknown>): PortalAcc
 
 async function startServer() {
   const app = express();
- app.use((_req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, x-session-token');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  if (_req.method === 'OPTIONS') return res.sendStatus(200);
-  next();
-});
+  app.use((req, res, next) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.header(
+      'Access-Control-Allow-Headers',
+      'Origin, X-Requested-With, Content-Type, Accept, Range, x-session-token',
+    );
+    res.header('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
+    res.header(
+      'Access-Control-Expose-Headers',
+      'Accept-Ranges, Content-Range, Content-Length, Content-Type',
+    );
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(200);
+      return;
+    }
+    next();
+  });
+  app.use(express.json({ limit: '25mb' }));
 
   // Fetch & parse remote M3U / M3U8 playlist
   app.post('/api/iptv/fetch-m3u', async (req, res) => {

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="hr" class="dark" data-theme="dark_studio">
+  <head>
+    <script>
+      (function () {
+        var host = (window.location && window.location.hostname) || '';
+        var proto = (window.location && window.location.protocol) || '';
+        var isStaticFirebaseHost =
+          /\.web\.app$/i.test(host) || /\.firebaseapp\.com$/i.test(host);
+        var isPackagedAppHost =
+          host === 'appassets.androidplatform.net' ||
+          proto === 'capacitor:' ||
+          proto === 'file:' ||
+          Boolean(window.WizardAndroidTV);
+
+        var DEFAULT_API_BASE = 'https://wizardiptv-player.onrender.com';
+        var STORAGE_KEY = 'wizard_api_base_v1';
+
+        function sanitizeApiBase(raw) {
+          if (!raw || typeof raw !== 'string') return '';
+          var trimmed = raw.trim().replace(/\/+$/, '');
+          if (!/^https?:\/\//i.test(trimmed)) return '';
+          return trimmed;
+        }
+
+        function getConfiguredApiBase() {
+          try {
+            if (window.WizardAndroidTV && typeof window.WizardAndroidTV.getBackendUrl === 'function') {
+              var nativeUrl = sanitizeApiBase(window.WizardAndroidTV.getBackendUrl());
+              if (nativeUrl) return nativeUrl;
+            }
+          } catch (_) {}
+          try {
+            var stored = sanitizeApiBase(window.localStorage.getItem(STORAGE_KEY));
+            if (stored) return stored;
+          } catch (_) {}
+          return DEFAULT_API_BASE;
+        }
+
+        var useExternalApi = isStaticFirebaseHost || isPackagedAppHost;
+        window.__WIZARD_IS_PACKAGED_TV__ = Boolean(isPackagedAppHost);
+        window.__WIZARD_GET_API_BASE__ = function () {
+          return useExternalApi ? getConfiguredApiBase() : '';
+        };
+        window.__WIZARD_SET_API_BASE__ = function (nextUrl) {
+          var clean = sanitizeApiBase(nextUrl);
+          try {
+            if (clean) {
+              window.localStorage.setItem(STORAGE_KEY, clean);
+            } else {
+              window.localStorage.removeItem(STORAGE_KEY);
+            }
+          } catch (_) {}
+          try {
+            if (window.WizardAndroidTV && typeof window.WizardAndroidTV.setBackendUrl === 'function') {
+              window.WizardAndroidTV.setBackendUrl(clean || '');
+            }
+          } catch (_) {}
+          return clean || DEFAULT_API_BASE;
+        };
+
+        if (!useExternalApi) return;
+
+        function rewriteApiUrl(val) {
+          if (typeof val === 'string' && val.startsWith('/api/')) {
+            return getConfiguredApiBase() + val;
+          }
+          return val;
+        }
+
+        var origFetch = window.fetch;
+        window.fetch = function (input, init) {
+          if (typeof input === 'string') {
+            input = rewriteApiUrl(input);
+          } else if (input && typeof Request !== 'undefined' && input instanceof Request) {
+            try {
+              var parsedUrl = new URL(input.url);
+              if (
+                parsedUrl.origin === window.location.origin &&
+                parsedUrl.pathname.startsWith('/api/')
+              ) {
+                input = new Request(
+                  getConfiguredApiBase() + parsedUrl.pathname + parsedUrl.search,
+                  input
+                );
+              }
+            } catch (_) {}
+          }
+          return origFetch.call(this, input, init);
+        };
+
+        if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype.open) {
+          var origXhrOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function (method, url) {
+            if (typeof url === 'string' && url.startsWith('/api/')) {
+              arguments[1] = rewriteApiUrl(url);
+            }
+            return origXhrOpen.apply(this, arguments);
+          };
+        }
+
+        var origSetAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+          if ((name === 'src' || name === 'href') && typeof value === 'string') {
+            value = rewriteApiUrl(value);
+          }
+          return origSetAttr.call(this, name, value);
+        };
+
+        function patchSrcProp(proto) {
+          if (!proto) return;
+          var desc = Object.getOwnPropertyDescriptor(proto, 'src');
+          if (desc && desc.set && desc.get && desc.configurable) {
+            Object.defineProperty(proto, 'src', {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: function () {
+                return desc.get.call(this);
+              },
+              set: function (value) {
+                return desc.set.call(this, typeof value === 'string' ? rewriteApiUrl(value) : value);
+              },
+            });
+          }
+        }
+        patchSrcProp(typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype);
+        patchSrcProp(typeof HTMLImageElement !== 'undefined' && HTMLImageElement.prototype);
+      })();
+    </script>
+
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0B0F17" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>Wizard IPTV — TV Box, EPG & Cloud Studio</title>
+    <meta
+      name="description"
+      content="Wizard IPTV: TV Box, mobilni i tablet player za M3U, Xtream Codes, Stalker Portal, XMLTV EPG i picone kanala."
+    />
+    <meta property="og:title" content="Wizard IPTV — TV Box, EPG & Cloud Studio" />
+    <meta
+      property="og:description"
+      content="Wizard IPTV: TV Box, mobilni i tablet player za M3U, Xtream Codes, Stalker Portal, XMLTV EPG i picone kanala."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>html,body{color:#f1f5f9;background-color:#070b12;margin:0}</style>
+    <script type="module" crossorigin src="/assets/index-B2YGLeZ5.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-kKC9a6xl.css">
+  </head>
+  <body class="antialiased" style="background-color:#070B12;color:#F1F5F9;">
+    <noscript>
+      <div style="padding:24px;font-family:sans-serif;color:#F1F5F9;">
+        Za pokretanje Wizard IPTV aplikacije potrebno je uključiti JavaScript u pregledniku.
+      </div>
+    </noscript>
+    <div id="root"></div>
+  </body>
+</html>

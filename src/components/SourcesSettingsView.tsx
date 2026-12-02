@@ -124,6 +124,12 @@ function formatExpiryMeta(expDateIso?: string): { text: string; tone: 'ok' | 'wa
   return { text: `Vrijedi do: ${dateLabel}`, tone: 'ok' };
 }
 
+type BackendWin = Window & {
+  __WIZARD_IS_PACKAGED_TV__?: boolean;
+  __WIZARD_GET_API_BASE__?: () => string;
+  __WIZARD_SET_API_BASE__?: (url: string) => string;
+};
+
 const UI_THEME_OPTIONS: Array<{
   id: UiThemeId;
   label: string;
@@ -277,6 +283,21 @@ export function SourcesSettingsView({
 
   // Per-source inline PIN prompt
   const [sourcePinPrompt, setSourcePinPrompt] = useState<SourcePinPromptState>(null);
+
+  // Android TV & Fire TV backend URL state
+  const isPackagedTv = Boolean((window as BackendWin).__WIZARD_IS_PACKAGED_TV__);
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(() => {
+    try {
+      const fromHelper = (window as BackendWin).__WIZARD_GET_API_BASE__?.();
+      if (fromHelper) return fromHelper;
+      return localStorage.getItem('wizard_api_base_v1') || 'https://wizardiptv-player.onrender.com';
+    } catch {
+      return 'https://wizardiptv-player.onrender.com';
+    }
+  });
+  const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
+  const [testingBackend, setTestingBackend] = useState(false);
+  const [adbCmdCopied, setAdbCmdCopied] = useState(false);
   const [sourcePinValue, setSourcePinValue] = useState('');
   const [sourcePinError, setSourcePinError] = useState<string | null>(null);
   const [sourcePinBusy, setSourcePinBusy] = useState(false);
@@ -1761,6 +1782,121 @@ export function SourcesSettingsView({
                 {new Date(lastGlobalRefreshIso).toLocaleString('hr-HR')}
               </p>
             )}
+          </div>
+
+          <div className="sv-surface border rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold sv-text flex items-center gap-2">
+                <Tv className="w-4 h-4 sv-accent-text" />
+                Android TV & Fire TV (APK paket i poslužitelj)
+              </h3>
+              <span className="text-[11px] px-2.5 py-0.5 rounded-full sv-accent-soft sv-accent-text font-medium">
+                {isPackagedTv ? 'Pokrenuto u Android TV APK-u' : 'Web / TV Box sučelje'}
+              </span>
+            </div>
+
+            <p className="text-xs sv-text-muted leading-relaxed">
+              Projekt je zapakiran kao nativni Android TV / Amazon Fire TV projekt (<span className="font-mono sv-text-secondary">android/</span>) s Leanback pokretačem, D-Pad upravljanjem i GitHub Actions gradnjom APK datoteke. Unutar APK-a možete postaviti adresu vašeg poslužitelja za FFmpeg, EPG i proxy:
+            </p>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium sv-text-secondary">
+                Backend poslužitelj (API URL za APK)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={backendUrlInput}
+                  onChange={(e) => setBackendUrlInput(e.target.value)}
+                  placeholder="https://wizardiptv-player.onrender.com ili http://192.168.1.50:3000"
+                  className="flex-1 sv-surface-alt border sv-border rounded-lg px-3 py-2 text-xs font-mono sv-text outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved =
+                      (window as BackendWin).__WIZARD_SET_API_BASE__?.(backendUrlInput) ||
+                      backendUrlInput.trim().replace(/\/+$/, '');
+                    setBackendUrlInput(saved);
+                    setBackendStatusMsg(`Spremljeno: ${saved}`);
+                  }}
+                  className="px-3 py-2 text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap"
+                >
+                  Spremi URL
+                </button>
+                <button
+                  type="button"
+                  disabled={testingBackend}
+                  onClick={async () => {
+                    const target = backendUrlInput.trim().replace(/\/+$/, '');
+                    if (!/^https?:\/\//i.test(target)) {
+                      setBackendStatusMsg('Unesite ispravan http:// ili https:// URL.');
+                      return;
+                    }
+                    setTestingBackend(true);
+                    setBackendStatusMsg('Provjera veze s poslužiteljem...');
+                    try {
+                      const res = await fetch(`${target}/api/iptv/probe-stream`, {
+                        method: 'GET',
+                      });
+                      const data = (await res.json().catch(() => ({}))) as { error?: string };
+                      if (res.status === 400 || res.ok || data.error) {
+                        setBackendStatusMsg(`Poslužitelj je dostupan (HTTP ${res.status}).`);
+                      } else {
+                        setBackendStatusMsg(`Poslužitelj je odgovorio s HTTP ${res.status}.`);
+                      }
+                    } catch (err) {
+                      setBackendStatusMsg(
+                        err instanceof Error
+                          ? `Veza nije uspjela: ${err.message}`
+                          : 'Poslužitelj nije dostupan.',
+                      );
+                    } finally {
+                      setTestingBackend(false);
+                    }
+                  }}
+                  className="px-3 py-2 text-xs font-medium sv-surface-alt sv-hover border sv-border-strong sv-text-secondary rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  {testingBackend ? 'Provjera...' : 'Testiraj'}
+                </button>
+              </div>
+              {backendStatusMsg && (
+                <p className="text-[11px] sv-accent-text">{backendStatusMsg}</p>
+              )}
+            </div>
+
+            <div className="sv-surface-alt border sv-border rounded-lg p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium sv-text-secondary">
+                  Izrada i instalacija APK-a na Fire TV / Android TV Box
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cmd =
+                      'npm run android:sync && cd android && gradle assembleDebug && adb install -r app/build/outputs/apk/debug/app-debug.apk';
+                    navigator.clipboard.writeText(cmd).catch(() => {});
+                    setAdbCmdCopied(true);
+                    setTimeout(() => setAdbCmdCopied(false), 1600);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] sv-surface border sv-border-strong sv-text-secondary rounded sv-hover"
+                >
+                  {adbCmdCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  {adbCmdCopied ? 'Kopirano' : 'Kopiraj naredbu'}
+                </button>
+              </div>
+              <ol className="text-[11px] sv-text-muted space-y-1 list-decimal list-inside leading-relaxed">
+                <li>
+                  Na GitHubu pokrenite workflow <span className="font-mono sv-text-secondary">Build Fire TV &amp; Android TV APK</span> i preuzmite gotov <span className="font-mono sv-text-secondary">.apk</span> (ili otvorite mapu <span className="font-mono sv-text-secondary">android/</span> u Android Studiju).
+                </li>
+                <li>
+                  Na Fire TV-u uključite <span className="sv-text-secondary">Developer Options → ADB Debugging</span> i <span className="sv-text-secondary">Apps from Unknown Sources</span>.
+                </li>
+                <li>
+                  Instalirajte putem <span className="font-mono sv-text-secondary">adb install -r</span> ili aplikacije <span className="sv-text-secondary">Downloader</span>.
+                </li>
+              </ol>
+            </div>
           </div>
         </div>
       </div>
