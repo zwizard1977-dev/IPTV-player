@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Calendar,
@@ -301,12 +301,19 @@ export function SourcesSettingsView({
   const [sourcePinValue, setSourcePinValue] = useState('');
   const [sourcePinError, setSourcePinError] = useState<string | null>(null);
   const [sourcePinBusy, setSourcePinBusy] = useState(false);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
 
-  const webImportBaseUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/web-unos` : '/web-unos';
+  const apiOrigin =
+    typeof window !== 'undefined' ? (window as BackendWin).__WIZARD_GET_API_BASE__?.() : '';
+  const webImportBaseUrl = apiOrigin
+    ? `${apiOrigin}/web-unos`
+    : typeof window !== 'undefined'
+      ? `${window.location.origin}/web-unos`
+      : '/web-unos';
   const webImportUrl = `${webImportBaseUrl}?mac=${encodeURIComponent(
     deviceIdentity.macAddress,
   )}&key=${encodeURIComponent(deviceIdentity.deviceKey)}`;
+  const webImportAttemptedRef = useRef(false);
 
   const handleCopyField = (field: 'link' | 'mac' | 'key', value: string) => {
     navigator.clipboard
@@ -318,8 +325,8 @@ export function SourcesSettingsView({
       .catch(() => {});
   };
 
-  useEffect(() => {
-    if (mode !== 'web_import' || webImportSession || creatingWebSession) return;
+  const triggerWebImportConnect = () => {
+    if (creatingWebSession) return;
     setCreatingWebSession(true);
     setWebSessionErr(null);
     onCreateWebImportSession()
@@ -329,7 +336,18 @@ export function SourcesSettingsView({
         );
       })
       .finally(() => setCreatingWebSession(false));
-  }, [creatingWebSession, mode, onCreateWebImportSession, webImportSession]);
+  };
+
+  useEffect(() => {
+    if (mode !== 'web_import') {
+      webImportAttemptedRef.current = false;
+      return;
+    }
+    if (webImportSession || creatingWebSession || webImportAttemptedRef.current) return;
+    webImportAttemptedRef.current = true;
+    triggerWebImportConnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, webImportSession]);
 
   useEffect(() => {
     if (!webImportUrl) {
@@ -995,8 +1013,23 @@ export function SourcesSettingsView({
                     Ova nasumična MAC adresa i posebni ključ vezani su isključivo uz ovu instalaciju (na drugom uređaju automatski se dodjeljuju novi MAC i ključ). Skenirajte QR kod ili otvorite web sučelje, unesite MAC i ključ te pošaljite M3U, Xtream ili Stalker listu izravno u Wizard IPTV.
                   </p>
 
-                  <div className="text-[11px] font-mono sv-text-muted sv-surface border sv-border rounded-lg px-3 py-2 break-all">
-                    {webImportBaseUrl}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono sv-text-muted sv-surface border sv-border rounded-lg px-3 py-2 break-all">
+                    <span>{webImportBaseUrl}</span>
+                    <span
+                      className={`font-sans font-semibold px-2 py-0.5 rounded shrink-0 ${
+                        webImportSession
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : creatingWebSession
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'bg-red-500/15 text-red-300'
+                      }`}
+                    >
+                      {webImportSession
+                        ? 'Portal aktivan'
+                        : creatingWebSession
+                          ? 'Spajanje...'
+                          : 'Nije spojeno'}
+                    </span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -1028,22 +1061,36 @@ export function SourcesSettingsView({
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={!webImportSession || pollingWebSession}
-                      onClick={() => {
-                        setPollingWebSession(true);
-                        onPollWebImportSession()
-                          .catch(() => {})
-                          .finally(() => setPollingWebSession(false));
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${pollingWebSession ? 'animate-spin' : ''}`}
-                      />
-                      Provjeri pristigle liste
-                    </button>
+                    {!webImportSession ? (
+                      <button
+                        type="button"
+                        disabled={creatingWebSession}
+                        onClick={triggerWebImportConnect}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${creatingWebSession ? 'animate-spin' : ''}`}
+                        />
+                        Ponovno poveži sesiju
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={pollingWebSession}
+                        onClick={() => {
+                          setPollingWebSession(true);
+                          onPollWebImportSession()
+                            .catch(() => {})
+                            .finally(() => setPollingWebSession(false));
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${pollingWebSession ? 'animate-spin' : ''}`}
+                        />
+                        Provjeri pristigle liste
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1182,9 +1229,50 @@ export function SourcesSettingsView({
 
         {/* Saved Sources List */}
         <div className="sv-surface border sv-border rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b sv-border flex items-center justify-between">
-            <h3 className="text-sm font-semibold sv-text">Spremljeni izvori</h3>
-            <span className="text-xs sv-text-muted tabular-nums">{sources.length}</span>
+          <div className="px-5 py-4 border-b sv-border flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold sv-text">Spremljeni izvori</h3>
+              <span className="text-xs sv-text-muted tabular-nums">({sources.length})</span>
+            </div>
+
+            {sources.length > 0 && (
+              <div className="flex items-center gap-2">
+                {!confirmDeleteAll ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteAll(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium sv-surface-alt hover:bg-red-500/15 border sv-border hover:border-red-500/60 sv-text-secondary hover:text-red-400 rounded-lg transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Obriši sve liste
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const src of sources) {
+                          if (!(src.isLocked && hasPlaylistPin && !unlockedSourceIds.includes(src.id))) {
+                            onDeleteSource(src.id);
+                          }
+                        }
+                        setConfirmDeleteAll(false);
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-500 text-white rounded-lg transition-colors"
+                    >
+                      Potvrdi brisanje svih
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAll(false)}
+                      className="px-2.5 py-1.5 text-xs font-medium sv-surface-alt sv-hover border sv-border sv-text-secondary rounded-lg transition-colors"
+                    >
+                      Odustani
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {sources.length === 0 ? (

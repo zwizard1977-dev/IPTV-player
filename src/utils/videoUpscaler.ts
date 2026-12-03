@@ -306,6 +306,8 @@ export function attachVideoUpscaler(
   let cachedCssH = Math.max(1, canvas.clientHeight || 720);
   let renderScale = 1;
   let slowFramesCount = 0;
+  let verifiedNonBlankFrames = 0;
+  let blankFrameChecks = 0;
 
   const drawFrame = (force = false) => {
     if (destroyed || taintedOrFailed || mode === 'off') {
@@ -385,6 +387,37 @@ export function attachVideoUpscaler(
     if (uContrastLoc) gl.uniform1f(uContrastLoc, meta.contrast);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (verifiedNonBlankFrames === 0 && curTime > 0.4) {
+      try {
+        const sampleX = Math.max(0, Math.floor(targetW / 2) - 2);
+        const sampleY = Math.max(0, Math.floor(targetH / 2) - 2);
+        const probe = new Uint8Array(4 * 4 * 4);
+        gl.readPixels(sampleX, sampleY, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, probe);
+        let maxChannel = 0;
+        for (let i = 0; i < probe.length; i += 4) {
+          if (probe[i] > maxChannel) maxChannel = probe[i];
+          if (probe[i + 1] > maxChannel) maxChannel = probe[i + 1];
+          if (probe[i + 2] > maxChannel) maxChannel = probe[i + 2];
+        }
+        if (maxChannel > 2) {
+          verifiedNonBlankFrames += 1;
+        } else {
+          blankFrameChecks += 1;
+          if (blankFrameChecks >= 10) {
+            taintedOrFailed = true;
+            setActive(false);
+            return;
+          }
+          return;
+        }
+      } catch {
+        taintedOrFailed = true;
+        setActive(false);
+        return;
+      }
+    }
+
     setActive(true);
 
     if (t0 > 0 && !video.paused) {

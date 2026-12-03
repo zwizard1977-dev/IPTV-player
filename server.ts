@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
 import express from 'express';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -3625,6 +3627,7 @@ async function startServer() {
   const webImportSessionsByCode = new Map<string, WebImportSession>();
   const webImportSessionsByMac = new Map<string, WebImportSession>();
   const WEB_IMPORT_TTL_MS = 24 * 60 * 60 * 1000;
+  const WEB_IMPORT_STORE_FILE = path.join(os.tmpdir(), 'wizard-web-import-sessions.json');
 
   function normalizeMacAddress(raw: unknown): string {
     const clean = String(raw || '')
@@ -3647,8 +3650,44 @@ async function startServer() {
       .slice(0, 16);
   }
 
+  function saveWebImportSessionsToDisk() {
+    try {
+      const list = Array.from(webImportSessionsByCode.values());
+      fs.writeFileSync(WEB_IMPORT_STORE_FILE, JSON.stringify(list), 'utf8');
+    } catch {
+      // ignore non-fatal disk write error
+    }
+  }
+
+  function loadWebImportSessionsFromDisk() {
+    try {
+      if (!fs.existsSync(WEB_IMPORT_STORE_FILE)) return;
+      const raw = fs.readFileSync(WEB_IMPORT_STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const sess = entry as WebImportSession;
+        if (!sess.code || !sess.macAddress || !sess.deviceKey || !sess.secretToken) continue;
+        if (typeof sess.expiresAt === 'number' && sess.expiresAt <= now) continue;
+        sess.items = Array.isArray(sess.items) ? sess.items : [];
+        webImportSessionsByCode.set(sess.code, sess);
+        const macKey = normalizeMacLookupKey(sess.macAddress);
+        if (macKey.length === 12) {
+          webImportSessionsByMac.set(macKey, sess);
+        }
+      }
+    } catch {
+      // ignore corrupt session store
+    }
+  }
+
+  loadWebImportSessionsFromDisk();
+
   function pruneWebImportSessions() {
     const now = Date.now();
+    let changed = false;
     for (const [code, sess] of webImportSessionsByCode.entries()) {
       if (sess.expiresAt <= now) {
         webImportSessionsByCode.delete(code);
@@ -3656,6 +3695,7 @@ async function startServer() {
         if (webImportSessionsByMac.get(macKey) === sess) {
           webImportSessionsByMac.delete(macKey);
         }
+        changed = true;
       }
     }
     while (webImportSessionsByCode.size > 500) {
@@ -3669,6 +3709,10 @@ async function startServer() {
           webImportSessionsByMac.delete(macKey);
         }
       }
+      changed = true;
+    }
+    if (changed) {
+      saveWebImportSessionsToDisk();
     }
   }
 
@@ -3754,6 +3798,7 @@ async function startServer() {
     };
     webImportSessionsByCode.set(code, sess);
     webImportSessionsByMac.set(macLookup, sess);
+    saveWebImportSessionsToDisk();
 
     res.json({
       code,
@@ -3804,6 +3849,7 @@ async function startServer() {
     } else {
       sess.items = [];
     }
+    saveWebImportSessionsToDisk();
     res.json({ ok: true, remaining: sess.items.length });
   });
 
@@ -3824,20 +3870,39 @@ async function startServer() {
       lockWithPin?: boolean;
     };
 
+    const normalizedSubmittedMac = normalizeMacAddress(body.macAddress);
     const targetMacNorm = normalizeMacLookupKey(body.macAddress);
     const providedKey = normalizeDeviceKey(body.deviceKey || body.code);
     const providedCode = String(body.code || '').trim().toUpperCase();
 
     let sess: WebImportSession | undefined;
-    if (targetMacNorm.length === 12) {
+    if (targetMacNorm.length === 12 && normalizedSubmittedMac) {
       sess = webImportSessionsByMac.get(targetMacNorm);
       if (!sess) {
-        res.status(404).json({
-          error: 'Uređaj s tom MAC adresom nije pronađen. Otvorite Wizard IPTV na uređaju.',
-        });
-        return;
-      }
-      if (!verifySessionToken(sess.deviceKey, providedKey)) {
+        if (providedKey.length < 6) {
+          res.status(400).json({
+            error: 'Unesite posebni ključ uređaja (najmanje 6 znakova) iz Wizard IPTV aplikacije.',
+          });
+          return;
+        }
+        // Auto-queue for valid (macAddress, deviceKey) even if server restarted before TV polled
+        const now = Date.now();
+        let code = providedKey.slice(0, 8);
+        if (webImportSessionsByCode.has(code)) {
+          code = generatePairingCode(8);
+        }
+        sess = {
+          code,
+          macAddress: normalizedSubmittedMac,
+          deviceKey: providedKey,
+          secretToken: randomBytes(24).toString('hex'),
+          createdAt: now,
+          expiresAt: now + WEB_IMPORT_TTL_MS,
+          items: [],
+        };
+        webImportSessionsByCode.set(code, sess);
+        webImportSessionsByMac.set(targetMacNorm, sess);
+      } else if (!verifySessionToken(sess.deviceKey, providedKey)) {
         res.status(403).json({
           error: 'Neispravan posebni ključ (kod) za navedenu MAC adresu uređaja.',
         });
@@ -3926,6 +3991,8 @@ async function startServer() {
     };
 
     sess.items.push(item);
+    sess.expiresAt = Date.now() + WEB_IMPORT_TTL_MS;
+    saveWebImportSessionsToDisk();
     res.json({
       ok: true,
       itemId: item.id,

@@ -65,6 +65,12 @@ import {
   parseXmltvClient,
 } from './utils/m3uParser';
 import { buildEpgIndex, selectBestEpgForChannel } from './utils/epgMatcher';
+import {
+  findNextFocusableInDirection,
+  focusElementForTv,
+  isOkRemoteKey,
+  type NavDirection,
+} from './utils/tvSpatialNav';
 
 async function readJsonSafe<T>(res: Response, fallbackError: string): Promise<T> {
   const text = await res.text();
@@ -170,7 +176,7 @@ function sanitizeUpscaleMode(raw: unknown): VideoUpscaleMode {
   if (raw === 'cas' || raw === 'cinema' || raw === 'sharp' || raw === 'off') {
     return raw;
   }
-  return 'cas';
+  return 'off';
 }
 
 const DEFAULT_SETTINGS: UserSettings = {
@@ -179,7 +185,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   playerEngine: 'media3_exoplayer',
   decoderMode: 'auto',
   prefer4k: true,
-  videoUpscaleMode: 'cas',
+  videoUpscaleMode: 'off',
   uiTheme: 'dark_studio',
   tvRemoteMode: true,
   hideAdultContent: false,
@@ -582,12 +588,85 @@ function WizardIptvApp() {
         handleSwitchTab(activeTab === 'sources' ? 'live' : 'sources');
       }
     };
+
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!settings.tvRemoteMode || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName || '';
+      const inputType = target instanceof HTMLInputElement ? target.type : '';
+      const isTextInput =
+        tag === 'TEXTAREA' ||
+        (tag === 'INPUT' &&
+          inputType !== 'checkbox' &&
+          inputType !== 'radio' &&
+          inputType !== 'button' &&
+          inputType !== 'submit' &&
+          inputType !== 'range');
+
+      if (e.key === 'Escape' || (e.key === 'Backspace' && !isTextInput)) {
+        if (document.fullscreenElement) return;
+        if (activeTab !== 'live') {
+          e.preventDefault();
+          handleSwitchTab('live');
+          return;
+        }
+      }
+
+      if (isOkRemoteKey(e) && !isTextInput && tag !== 'SELECT') {
+        if (target && target.getAttribute('role') === 'button') {
+          e.preventDefault();
+          target.click();
+          return;
+        }
+        if (e.keyCode === 23 && target && (tag === 'BUTTON' || tag === 'A')) {
+          e.preventDefault();
+          target.click();
+          return;
+        }
+      }
+
+      const dirMap: Record<string, NavDirection> = {
+        ArrowUp: 'up',
+        ArrowDown: 'down',
+        ArrowLeft: 'left',
+        ArrowRight: 'right',
+      };
+      const dir = dirMap[e.key];
+      if (!dir) return;
+      if (isTextInput && (dir === 'left' || dir === 'right')) return;
+      if (tag === 'SELECT') return;
+      if (tag === 'INPUT' && inputType === 'range' && (dir === 'left' || dir === 'right')) {
+        return;
+      }
+
+      const nextTarget = findNextFocusableInDirection(target, dir);
+      if (nextTarget) {
+        e.preventDefault();
+        focusElementForTv(nextTarget);
+      }
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (!settings.tvRemoteMode) return;
+      const el = e.target as HTMLElement | null;
+      if (!el || el === document.body) return;
+      try {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      } catch {
+        // ignore scroll errors
+      }
+    };
+
     window.addEventListener('wizard-tv-key', onTvKey);
+    window.addEventListener('keydown', onGlobalKeyDown);
+    document.addEventListener('focusin', onFocusIn);
     return () => {
       delete win.__wizardHandleTvBack;
       window.removeEventListener('wizard-tv-key', onTvKey);
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
     };
-  }, [activeTab, handleSwitchTab]);
+  }, [activeTab, handleSwitchTab, settings.tvRemoteMode]);
 
   useEffect(() => {
     if (sources.length === 0) {
@@ -2092,7 +2171,10 @@ function WizardIptvApp() {
   useEffect(() => {
     if (!webImportSession) {
       createWebImportSession().catch(() => {});
-      return;
+      const retryTimer = window.setInterval(() => {
+        createWebImportSession().catch(() => {});
+      }, 10000);
+      return () => window.clearInterval(retryTimer);
     }
     const pollInterval = activeTab === 'sources' ? 3500 : 8000;
     const timer = window.setInterval(() => {
@@ -2329,7 +2411,7 @@ function WizardIptvApp() {
 
       {/* Strict 3-zone Top Bar Contract with Tactile Nav Buttons */}
       <header className="sticky top-0 z-30 sv-header backdrop-blur-md border-b sv-border">
-        <div className="w-full max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-3 sm:gap-4">
+        <div className="w-full mx-auto px-3 sm:px-5 lg:px-6 py-2.5 flex items-center justify-between gap-3 sm:gap-4">
           <button
             type="button"
             onClick={() => handleSwitchTab('live')}
@@ -2399,7 +2481,7 @@ function WizardIptvApp() {
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 w-full max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-8 py-4 sm:py-6">
+      <main className="relative z-10 flex-1 w-full mx-auto px-3 sm:px-5 lg:px-6 py-3 sm:py-4 lg:py-5">
         {(activeTab === 'live' || activeTab === 'vod' || activeTab === 'series') && (
           <LiveTvView
             mode={activeTab}
@@ -2588,6 +2670,8 @@ function WizardIptvApp() {
             onDeleteSource={async (sourceId) => {
               setSources((prev) => prev.filter((s) => s.id !== sourceId));
               setChannels((prev) => prev.filter((c) => c.sourceId !== sourceId));
+              setActiveChannel((prev) => (prev && prev.sourceId === sourceId ? null : prev));
+              setSelectedSourceId((prev) => (prev === sourceId ? 'all' : prev));
               const removedEpgIds = new Set(
                 epgSourcesRef.current
                   .filter((e) => e.playlistSourceId === sourceId)

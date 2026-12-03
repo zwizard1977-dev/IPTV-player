@@ -49,6 +49,7 @@ import {
   normalizeChannelCategory,
 } from '../utils/m3uParser';
 import { VideoPlayer, type QuickDrawerChannelItem } from './VideoPlayer';
+import { focusElementForTv, isOkRemoteKey } from '../utils/tvSpatialNav';
 
 interface LiveTvViewProps {
   mode: 'live' | 'vod' | 'series';
@@ -561,6 +562,93 @@ export function LiveTvView({
     [activeChannel, filteredChannels, onSelectChannel, scopeChannels],
   );
 
+  useEffect(() => {
+    if (mode !== 'live') return;
+    const onTvChannelEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ key?: string }>).detail;
+      if (detail?.key === 'channel_up') {
+        handleStepChannel(-1);
+      } else if (detail?.key === 'channel_down') {
+        handleStepChannel(1);
+      }
+    };
+    const onGlobalChannelKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ChannelUp') {
+        e.preventDefault();
+        handleStepChannel(-1);
+      } else if (e.key === 'ChannelDown') {
+        e.preventDefault();
+        handleStepChannel(1);
+      }
+    };
+    window.addEventListener('wizard-tv-key', onTvChannelEvent);
+    window.addEventListener('keydown', onGlobalChannelKey);
+    return () => {
+      window.removeEventListener('wizard-tv-key', onTvChannelEvent);
+      window.removeEventListener('keydown', onGlobalChannelKey);
+    };
+  }, [handleStepChannel, mode]);
+
+  const focusChannelColumn = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      const selected = document.querySelector(
+        '[data-channel-row="true"][data-selected="true"]',
+      ) as HTMLElement | null;
+      const firstRow = document.querySelector(
+        '[data-channel-row="true"]',
+      ) as HTMLElement | null;
+      const firstPoster = document.querySelector(
+        '[data-poster-card="true"]',
+      ) as HTMLElement | null;
+      focusElementForTv(selected || firstRow || firstPoster);
+    });
+  }, []);
+
+  const focusCategoryColumn = useCallback(() => {
+    const activeCat = document.querySelector(
+      '[data-category-btn="true"][aria-current="true"]',
+    ) as HTMLElement | null;
+    const firstCat = document.querySelector(
+      '[data-category-btn="true"]',
+    ) as HTMLElement | null;
+    focusElementForTv(activeCat || firstCat);
+  }, []);
+
+  const handleCol1KeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>, onActivate?: () => void) => {
+      const nativeEvent = e.nativeEvent;
+      if (isOkRemoteKey(nativeEvent) && onActivate) {
+        e.preventDefault();
+        onActivate();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const aside = e.currentTarget.closest('aside');
+        if (!aside) return;
+        const items = Array.from(
+          aside.querySelectorAll<HTMLElement>('[data-source-btn="true"], [data-category-btn="true"]'),
+        ).filter((el) => el.offsetParent !== null);
+        const curIdx = items.indexOf(e.currentTarget);
+        if (curIdx >= 0) {
+          const nextIdx = e.key === 'ArrowDown' ? curIdx + 1 : curIdx - 1;
+          if (nextIdx >= 0 && nextIdx < items.length) {
+            e.preventDefault();
+            focusElementForTv(items[nextIdx]);
+          }
+        }
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (onActivate) {
+          onActivate();
+        }
+        focusChannelColumn();
+      }
+    },
+    [focusChannelColumn],
+  );
+
   const currentProgramInfoMap = useMemo(() => {
     const map = new Map<string, { title: string; progressPct: number; programs: EpgProgram[] }>();
     if (epgPrograms.length === 0 || visibleChannels.length === 0) return map;
@@ -806,20 +894,26 @@ export function LiveTvView({
 
   const renderCategoryButton = (group: string, count: number) => {
     const isOpen = activeOpenedGroup === group;
+    const activateCategory = () => {
+      setOpenedGroup(group);
+      setMobilePane('channels');
+      setSearch('');
+      if ((mode === 'vod' || mode === 'series') && catalogLayout === 'grid') {
+        setCatalogPlayerOpen(false);
+      }
+    };
     return (
       <button
         key={group}
         type="button"
-        onClick={() => {
-          setOpenedGroup(group);
-          setMobilePane('channels');
-          setSearch('');
-          if ((mode === 'vod' || mode === 'series') && catalogLayout === 'grid') {
-            setCatalogPlayerOpen(false);
-          }
-        }}
+        data-category-btn="true"
+        onClick={activateCategory}
+        onKeyDown={(e) => handleCol1KeyDown(e, () => {
+          activateCategory();
+          focusChannelColumn();
+        })}
         aria-current={isOpen ? 'true' : undefined}
-        className={`w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-between gap-2 text-left text-sm transition-colors ${
+        className={`w-full min-h-[44px] px-3 py-2 rounded-lg flex items-center justify-between gap-2 text-left text-sm transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] ${
           isOpen
             ? 'sv-accent-bg font-medium'
             : 'sv-text-secondary sv-hover'
@@ -845,7 +939,7 @@ export function LiveTvView({
   return (
     <div className="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
       {/* Left Master-Detail Browser: order-2 on mobile/tablet so VideoPlayer is first, order-1 on desktop */}
-      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[calc(100vh-140px)]">
+      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[calc(100vh-112px)] lg:h-[calc(100vh-112px)] lg:max-h-[calc(100vh-112px)]">
         {/* Mobile pane switcher (< sm) */}
         <div className="sm:hidden grid grid-cols-2 gap-1.5 p-2 sv-surface-alt border-b sv-border">
           <button
@@ -879,7 +973,7 @@ export function LiveTvView({
         <div
           className={`${
             mobilePane === 'categories' ? 'flex' : 'hidden sm:flex'
-          } w-full sm:w-[225px] md:w-[245px] xl:w-[270px] 2xl:w-[300px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-140px)]`}
+          } w-full sm:w-[225px] md:w-[245px] xl:w-[270px] 2xl:w-[300px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-112px)] lg:h-full lg:max-h-full`}
         >
           {/* Source Selector Section */}
           <div className="border-b sv-border flex flex-col">
@@ -953,8 +1047,10 @@ export function LiveTvView({
                         <button
                           key={src.id}
                           type="button"
+                          data-source-btn="true"
                           onClick={() => onSelectSource(src.id)}
-                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                          onKeyDown={(e) => handleCol1KeyDown(e, () => onSelectSource(src.id))}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] ${
                             isActive
                               ? 'sv-accent-bg'
                               : 'sv-text-secondary sv-hover'
@@ -1007,8 +1103,10 @@ export function LiveTvView({
                         <button
                           key={src.id}
                           type="button"
+                          data-source-btn="true"
                           onClick={() => onSelectSource(src.id)}
-                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                          onKeyDown={(e) => handleCol1KeyDown(e, () => onSelectSource(src.id))}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] ${
                             isActive
                               ? 'sv-accent-bg'
                               : 'sv-text-secondary sv-hover'
@@ -1061,8 +1159,10 @@ export function LiveTvView({
                         <button
                           key={src.id}
                           type="button"
+                          data-source-btn="true"
                           onClick={() => onSelectSource(src.id)}
-                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                          onKeyDown={(e) => handleCol1KeyDown(e, () => onSelectSource(src.id))}
+                          className={`w-full px-2.5 py-1.5 rounded-lg text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] ${
                             isActive
                               ? 'sv-accent-bg'
                               : 'sv-text-secondary sv-hover'
@@ -1162,7 +1262,7 @@ export function LiveTvView({
           <div
             className={`${
               mobilePane === 'channels' ? 'flex' : 'hidden sm:flex'
-            } w-full sm:flex-1 lg:w-[280px] xl:w-[320px] 2xl:w-[360px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-140px)]`}
+            } w-full sm:flex-1 lg:w-[280px] xl:w-[320px] 2xl:w-[360px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-112px)] lg:h-full lg:max-h-full`}
           >
             <div className="p-3.5 border-b sv-border space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -1251,30 +1351,51 @@ export function LiveTvView({
                       <div
                         key={ch.id}
                         data-channel-row="true"
+                        data-row-idx={idx}
                         data-selected={isSelected ? 'true' : undefined}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
+                          if (isOkRemoteKey(e.nativeEvent) || e.key === ' ') {
                             e.preventDefault();
                             onSelectChannel(ch);
                           } else if (e.key === 'ArrowRight') {
                             const playerEl = document.getElementById('wizard-video-player');
                             if (playerEl) {
                               e.preventDefault();
-                              playerEl.focus();
+                              focusElementForTv(playerEl);
                             }
+                          } else if (e.key === 'ArrowLeft') {
+                            e.preventDefault();
+                            focusCategoryColumn();
                           } else if (e.key === 'ArrowDown') {
                             e.preventDefault();
                             const nextEl = e.currentTarget.nextElementSibling as HTMLElement | null;
-                            if (nextEl && nextEl.dataset.channelRow === 'true') nextEl.focus();
+                            if (nextEl && nextEl.dataset.channelRow === 'true') {
+                              focusElementForTv(nextEl);
+                            } else if (filteredChannels.length > visibleChannels.length) {
+                              const nextTargetIdx = idx + 1;
+                              setVisibleCount((prev) => prev + 100);
+                              window.setTimeout(() => {
+                                const loadedRow = channelListRef.current?.querySelector(
+                                  `[data-channel-row="true"][data-row-idx="${nextTargetIdx}"]`,
+                                ) as HTMLElement | null;
+                                focusElementForTv(loadedRow);
+                              }, 50);
+                            }
                           } else if (e.key === 'ArrowUp') {
                             e.preventDefault();
                             const prevEl = e.currentTarget.previousElementSibling as HTMLElement | null;
-                            if (prevEl && prevEl.dataset.channelRow === 'true') prevEl.focus();
+                            if (prevEl && prevEl.dataset.channelRow === 'true') {
+                              focusElementForTv(prevEl);
+                            } else {
+                              const searchInput = channelListRef.current
+                                ?.previousElementSibling?.querySelector('input') as HTMLElement | null;
+                              focusElementForTv(searchInput);
+                            }
                           }
                         }}
-                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[58px] transition-colors cursor-pointer ${
+                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[58px] transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--sv-accent)] ${
                           isSelected ? 'sv-accent-soft' : 'sv-hover'
                         }`}
                         onClick={() => onSelectChannel(ch)}
@@ -2442,6 +2563,7 @@ export function LiveTvView({
                               >
                                 <button
                                   type="button"
+                                  data-poster-card="true"
                                   onClick={() => {
                                     onSelectChannel(ch);
                                     setCatalogPlayerOpen(true);
@@ -2449,7 +2571,7 @@ export function LiveTvView({
                                       window.scrollTo({ top: 0, behavior: 'smooth' });
                                     });
                                   }}
-                                  className="flex flex-col text-left flex-1 focus:outline-none"
+                                  className="flex flex-col text-left flex-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] rounded-xl"
                                 >
                                   <div className="relative w-full aspect-[2/3] bg-gradient-to-br from-slate-900 via-slate-950 to-black overflow-hidden flex items-center justify-center">
                                     {thumb.src ? (

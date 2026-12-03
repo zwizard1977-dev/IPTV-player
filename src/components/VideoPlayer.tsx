@@ -524,7 +524,11 @@ export function VideoPlayer({
   useEffect(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!channel || !video || !canvas) {
+    const isPackagedAndroidTv =
+      typeof window !== 'undefined' &&
+      Boolean((window as Window & { WizardAndroidTV?: unknown }).WizardAndroidTV);
+
+    if (!channel || !video || !canvas || activeUpscaleMode === 'off' || isPackagedAndroidTv) {
       upscalerRef.current?.destroy();
       upscalerRef.current = null;
       setUpscalerDrawing(false);
@@ -557,7 +561,7 @@ export function VideoPlayer({
       setUpscalerDrawing(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channel?.id]);
+  }, [channel?.id, activeUpscaleMode]);
 
   useEffect(() => {
     upscalerRef.current?.updateMode(activeUpscaleMode);
@@ -1436,6 +1440,21 @@ export function VideoPlayer({
     userAllCodecs,
   ]);
 
+  // If audio plays without video picture (e.g., HEVC/MPEG2 video + AAC audio), auto-switch to FFmpeg H.264 transcode
+  useEffect(() => {
+    if (!playbackChannel || autoTranscodeActive || transcodeFailedRef.current) return;
+    if (playerEngine === 'ffmpeg' || userAllCodecs) return;
+    const checkTimer = window.setInterval(() => {
+      const v = videoRef.current;
+      if (!v || v.paused) return;
+      if (v.readyState >= 2 && v.currentTime > 1.8 && (v.videoWidth === 0 || v.videoHeight === 0)) {
+        window.clearInterval(checkTimer);
+        setAutoTranscodeActive(true);
+      }
+    }, 800);
+    return () => window.clearInterval(checkTimer);
+  }, [autoTranscodeActive, playbackChannel, playerEngine, userAllCodecs]);
+
   const togglePlay = () => {
     const video = videoRef.current;
     if (!video || !channel) return;
@@ -1993,7 +2012,7 @@ export function VideoPlayer({
       className={`${
         isPseudoFullscreen
           ? 'fixed inset-0 z-50 w-screen h-screen bg-black overflow-hidden group outline-none'
-          : 'relative w-full aspect-video bg-[#080B12] border sv-border rounded-xl overflow-hidden group outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]'
+          : 'relative w-full aspect-video lg:max-h-[calc(100vh-280px)] bg-[#080B12] border sv-border rounded-xl overflow-hidden group outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]'
       } ${isFullscreen && !showControlsOverlay && isPlaying && !epgDetailsOpen ? 'cursor-none' : ''}`}
     >
       {!channel ? (
@@ -2041,11 +2060,7 @@ export function VideoPlayer({
           <video
             ref={videoRef}
             preload="auto"
-            className={`w-full h-full object-contain bg-black transition-opacity duration-150 ${
-              upscalerDrawing && activeUpscaleMode !== 'off'
-                ? 'opacity-[0.001]'
-                : 'opacity-100'
-            }`}
+            className="w-full h-full object-contain bg-black opacity-100"
             playsInline
             onClick={() => {
               if (isFullscreen && osdVisible && isPlaying) {
@@ -2061,6 +2076,9 @@ export function VideoPlayer({
             onDoubleClick={handleFullscreen}
             onPlay={() => {
               setIsPlaying(true);
+              setHasFreezeFrame(false);
+            }}
+            onLoadedData={() => {
               setHasFreezeFrame(false);
             }}
             onPlaying={() => {
@@ -2085,6 +2103,7 @@ export function VideoPlayer({
                 bufferingIndicatorTimerRef.current = null;
               }
               setIsBuffering(false);
+              setHasFreezeFrame(false);
             }}
             onWaiting={() => {
               if (bufferingIndicatorTimerRef.current !== null) {

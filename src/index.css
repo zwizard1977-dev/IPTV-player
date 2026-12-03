@@ -149,25 +149,34 @@
     color-scheme: dark;
   }
 
-  html,
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--sv-bg);
+    color: var(--sv-text);
+    overflow-x: clip;
+    overflow-y: auto;
+    scroll-behavior: smooth;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: var(--sv-bg);
     color: var(--sv-text);
     transition: background-color 180ms ease, color 180ms ease;
-    overflow-x: hidden;
+    overflow-x: clip;
+    min-height: 100vh;
     -webkit-tap-highlight-color: transparent;
   }
 
-  @media (min-width: 1680px) {
+  @media (min-width: 1920px) {
     html {
-      font-size: 16.5px;
+      font-size: 15.5px;
     }
   }
 
-  @media (min-width: 2200px) {
+  @media (min-width: 2400px) {
     html {
-      font-size: 18px;
+      font-size: 16.5px;
     }
   }
 

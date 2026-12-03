@@ -65,6 +65,9 @@ class MainActivity : AppCompatActivity() {
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             isFocusable = true
             isFocusableInTouchMode = true
+            isVerticalScrollBarEnabled = true
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -78,6 +81,9 @@ class MainActivity : AppCompatActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+                builtInZoomControls = false
+                displayZoomControls = false
                 allowFileAccess = false
                 allowContentAccess = true
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -136,25 +142,21 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onHideCustomView() {
-                    val active = customView ?: return
-                    rootContainer.removeView(active)
-                    customView = null
-                    customViewCallback?.onCustomViewHidden()
-                    customViewCallback = null
-                    webView.visibility = View.VISIBLE
-                    hideSystemBars()
+                    exitCustomFullscreen()
                 }
             }
         }
 
         rootContainer.addView(webView)
         setContentView(rootContainer)
+        webView.requestFocus()
         webView.loadUrl(ENTRY_URL)
     }
 
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        webView.requestFocus()
         hideSystemBars()
     }
 
@@ -208,9 +210,20 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun exitCustomFullscreen() {
+        val active = customView ?: return
+        rootContainer.removeView(active)
+        customView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        webView.visibility = View.VISIBLE
+        webView.requestFocus()
+        hideSystemBars()
+    }
+
     private fun handleBackNavigation() {
         if (customView != null) {
-            webView.webChromeClient?.onHideCustomView()
+            exitCustomFullscreen()
             return
         }
         webView.evaluateJavascript(
