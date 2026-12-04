@@ -2010,10 +2010,14 @@ async function startServer() {
 
       const reader = upstream.body.getReader();
       let clientAborted = false;
-      req.on('close', () => {
+      const abortUpstream = () => {
+        if (clientAborted) return;
         clientAborted = true;
         reader.cancel().catch(() => {});
-      });
+      };
+      req.on('close', abortUpstream);
+      res.on('close', abortUpstream);
+      req.socket?.on('close', abortUpstream);
 
       if (isM3u8Candidate) {
         const firstRead = await reader.read();
@@ -3426,6 +3430,8 @@ async function startServer() {
     };
 
     req.on('close', cleanupProcs);
+    res.on('close', cleanupProcs);
+    req.socket?.on('close', cleanupProcs);
 
     const rawSeek = Number(req.query.ss);
     const seekSec =

@@ -592,7 +592,14 @@ export function LiveTvView({
   }, [handleStepChannel, mode]);
 
   const focusChannelColumn = useCallback(() => {
-    window.requestAnimationFrame(() => {
+    const tryFocus = () => {
+      const pinField = document.querySelector(
+        'section input[type="password"]',
+      ) as HTMLElement | null;
+      if (pinField) {
+        focusElementForTv(pinField);
+        return;
+      }
       const selected = document.querySelector(
         '[data-channel-row="true"][data-selected="true"]',
       ) as HTMLElement | null;
@@ -602,7 +609,13 @@ export function LiveTvView({
       const firstPoster = document.querySelector(
         '[data-poster-card="true"]',
       ) as HTMLElement | null;
-      focusElementForTv(selected || firstRow || firstPoster);
+      const fallbackBtn = document.querySelector(
+        'section button:not(:disabled)',
+      ) as HTMLElement | null;
+      focusElementForTv(selected || firstRow || firstPoster || fallbackBtn);
+    };
+    window.requestAnimationFrame(() => {
+      tryFocus();
     });
   }, []);
 
@@ -637,13 +650,14 @@ export function LiveTvView({
             e.preventDefault();
             focusElementForTv(items[nextIdx]);
           }
+          // When ArrowUp at curIdx === 0, leave un-prevented so App spatial nav reaches Top Bar
         }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         if (onActivate) {
           onActivate();
         }
-        focusChannelColumn();
+        window.setTimeout(() => focusChannelColumn(), 35);
       }
     },
     [focusChannelColumn],
@@ -937,15 +951,25 @@ export function LiveTvView({
   const activeChannelCardThumb = activeChannel ? resolveThumbForChannel(activeChannel) : null;
 
   return (
-    <div className="flex flex-col lg:flex-row gap-4 sm:gap-5 items-start">
-      {/* Left Master-Detail Browser: order-2 on mobile/tablet so VideoPlayer is first, order-1 on desktop */}
-      <aside className="order-2 lg:order-1 w-full lg:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 sm:max-h-[calc(100vh-112px)] lg:h-[calc(100vh-112px)] lg:max-h-[calc(100vh-112px)]">
+    <div
+      className={`flex flex-col md:flex-row gap-3 lg:gap-4 items-stretch ${
+        mode === 'live' ? 'md:flex-1 md:min-h-0 md:h-full' : 'items-start'
+      }`}
+    >
+      {/* Left Master-Detail Browser: side-by-side from md: (768px+, including 960x540 Android TV) */}
+      <aside
+        className={`order-2 md:order-1 w-full md:w-auto shrink-0 sv-surface backdrop-blur-sm border sv-border rounded-xl overflow-hidden flex flex-col sm:flex-row divide-y sm:divide-y-0 sm:divide-x divide-slate-800 ${
+          mode === 'live'
+            ? 'sm:max-h-[460px] md:h-full md:max-h-full min-h-0'
+            : 'sm:max-h-[calc(100dvh-96px)] md:sticky md:top-0 md:h-[calc(100dvh-96px)] min-h-0'
+        }`}
+      >
         {/* Mobile pane switcher (< sm) */}
         <div className="sm:hidden grid grid-cols-2 gap-1.5 p-2 sv-surface-alt border-b sv-border">
           <button
             type="button"
             onClick={() => setMobilePane('categories')}
-            className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors ${
+            className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
               mobilePane === 'categories'
                 ? 'sv-accent-bg'
                 : 'sv-surface sv-text-secondary border sv-border'
@@ -959,7 +983,7 @@ export function LiveTvView({
               if (activeOpenedGroup === null) setOpenedGroup('Sve');
               setMobilePane('channels');
             }}
-            className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors ${
+            className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
               mobilePane === 'channels'
                 ? 'sv-accent-bg'
                 : 'sv-surface sv-text-secondary border sv-border'
@@ -973,10 +997,10 @@ export function LiveTvView({
         <div
           className={`${
             mobilePane === 'categories' ? 'flex' : 'hidden sm:flex'
-          } w-full sm:w-[225px] md:w-[245px] xl:w-[270px] 2xl:w-[300px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-112px)] lg:h-full lg:max-h-full`}
+          } w-full sm:w-[205px] lg:w-[250px] xl:w-[275px] flex-col min-h-0 max-h-[420px] sm:max-h-full md:h-full`}
         >
           {/* Source Selector Section */}
-          <div className="border-b sv-border flex flex-col">
+          <div className="border-b sv-border flex flex-col shrink-0">
             <div className="px-3.5 py-2.5 border-b sv-border flex items-center justify-between gap-2 sv-surface-alt">
               <span className="text-xs font-semibold sv-text whitespace-nowrap truncate">
                 Izbor izvora
@@ -1032,7 +1056,7 @@ export function LiveTvView({
                 </button>
               </div>
             ) : (
-              <div className="max-h-[210px] overflow-y-auto p-2 space-y-2.5">
+              <div className="max-h-[145px] lg:max-h-[190px] overflow-y-auto p-2 space-y-2">
                 {groupedSources.stalker.length > 0 && (
                   <div className="space-y-1">
                     <div className="px-2 flex items-center gap-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-300/90">
@@ -1262,12 +1286,12 @@ export function LiveTvView({
           <div
             className={`${
               mobilePane === 'channels' ? 'flex' : 'hidden sm:flex'
-            } w-full sm:flex-1 lg:w-[280px] xl:w-[320px] 2xl:w-[360px] flex-col min-h-0 max-h-[460px] sm:max-h-[calc(100vh-112px)] lg:h-full lg:max-h-full`}
+            } w-full sm:flex-1 md:w-[235px] lg:w-[295px] xl:w-[335px] flex-col min-h-0 max-h-[420px] sm:max-h-full md:h-full`}
           >
-            <div className="p-3.5 border-b sv-border space-y-3">
+            <div className="p-2.5 sm:p-3 border-b sv-border space-y-2 shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex items-baseline gap-2">
-                  <h3 className="text-sm font-semibold sv-text truncate">
+                  <h3 className="text-xs sm:text-sm font-semibold sv-text truncate">
                     {activeOpenedGroup || 'Sve'}
                   </h3>
                   <span className="text-xs sv-text-muted tabular-nums shrink-0">
@@ -1282,20 +1306,26 @@ export function LiveTvView({
                   }}
                   aria-label="Zatvori popis kanala"
                   title="Zatvori popis kanala"
-                  className="p-2 rounded-md sv-text-muted sv-hover transition-colors shrink-0"
+                  className="p-1.5 rounded-md sv-text-muted sv-hover transition-colors shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               <div className="relative">
-                <Search className="w-4 h-4 sv-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-3.5 h-3.5 sv-text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      focusChannelColumn();
+                    }
+                  }}
                   placeholder={`Pretraži u "${activeOpenedGroup || 'Sve'}"...`}
-                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg pl-9 pr-3 py-2 text-sm sv-text placeholder:opacity-60 outline-none transition-colors"
+                  className="w-full sv-surface-alt border sv-border focus:border-blue-500 rounded-lg pl-8 pr-2.5 py-1.5 text-xs sm:text-sm sv-text placeholder:opacity-60 outline-none transition-colors"
                 />
               </div>
             </div>
@@ -1307,7 +1337,7 @@ export function LiveTvView({
                   liveScrollTopRef.current = e.currentTarget.scrollTop;
                 }
               }}
-              className="overflow-y-auto divide-y divide-slate-800/70 flex-1"
+              className="overflow-y-auto divide-y divide-slate-800/70 flex-1 min-h-0"
             >
               {filteredChannels.length === 0 ? (
                 <div className="p-6 text-center space-y-3">
@@ -1358,7 +1388,15 @@ export function LiveTvView({
                         onKeyDown={(e) => {
                           if (isOkRemoteKey(e.nativeEvent) || e.key === ' ') {
                             e.preventDefault();
-                            onSelectChannel(ch);
+                            if (activeChannel?.id === ch.id && mode === 'live') {
+                              window.dispatchEvent(
+                                new CustomEvent('wizard-tv-key', {
+                                  detail: { key: 'enter_fullscreen' },
+                                }),
+                              );
+                            } else {
+                              onSelectChannel(ch);
+                            }
                           } else if (e.key === 'ArrowRight') {
                             const playerEl = document.getElementById('wizard-video-player');
                             if (playerEl) {
@@ -1500,8 +1538,14 @@ export function LiveTvView({
         )}
       </aside>
 
-      {/* Main Video + EPG / VOD / Series Details Strip (order-1 on mobile/tablet, order-2 on desktop) */}
-      <section className="order-1 lg:order-2 flex-1 min-w-0 w-full space-y-4 sm:space-y-5">
+      {/* Main Video + EPG / VOD / Series Details Strip (order-1 on mobile, order-2 side-by-side from md:) */}
+      <section
+        className={`order-1 md:order-2 flex-1 min-w-0 w-full ${
+          mode === 'live'
+            ? 'flex flex-col gap-2.5 lg:gap-3.5 md:h-full md:min-h-0 md:overflow-y-auto scrollbar-none'
+            : 'space-y-4 sm:space-y-5'
+        }`}
+      >
         {isSelectedSourceLocked && activeSourceObj ? (
           <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-8 sm:p-12 flex flex-col items-center justify-center text-center min-h-[380px]">
             <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center mb-4">
@@ -1954,7 +1998,7 @@ export function LiveTvView({
             )}
 
             {mode === 'live' ? (
-          <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-4 sm:p-5">
+          <div className="sv-surface backdrop-blur-sm border sv-border rounded-xl p-3 sm:p-4 shrink-0">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div
                 id="wizard-left-epg-card"

@@ -10,7 +10,24 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-function isElementVisible(el: HTMLElement): boolean {
+export function isTextInputElement(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const t = (el as HTMLInputElement).type;
+    return (
+      t !== 'checkbox' &&
+      t !== 'radio' &&
+      t !== 'button' &&
+      t !== 'submit' &&
+      t !== 'range'
+    );
+  }
+  return (el as HTMLElement).isContentEditable === true;
+}
+
+export function isElementVisible(el: HTMLElement): boolean {
   if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') {
     return false;
   }
@@ -22,7 +39,7 @@ function isElementVisible(el: HTMLElement): boolean {
   return rect.width > 1 && rect.height > 1;
 }
 
-function getAllFocusable(): HTMLElement[] {
+export function getAllFocusable(): HTMLElement[] {
   const modalRoot = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
   const root: ParentNode = modalRoot || document;
   const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
@@ -31,6 +48,20 @@ function getAllFocusable(): HTMLElement[] {
     if (tabIdx === '-1') return false;
     return isElementVisible(el);
   });
+}
+
+export function findPreferredInitialTvFocus(): HTMLElement | null {
+  const candidates = getAllFocusable();
+  if (candidates.length === 0) return null;
+  return (
+    candidates.find((el) => el.dataset.channelRow === 'true' && el.dataset.selected === 'true') ||
+    candidates.find((el) => el.dataset.categoryBtn === 'true' && el.getAttribute('aria-current') === 'true') ||
+    candidates.find((el) => el.dataset.channelRow === 'true') ||
+    candidates.find((el) => el.dataset.categoryBtn === 'true') ||
+    candidates.find((el) => el.id === 'wizard-video-player') ||
+    candidates.find((el) => el.dataset.topbarBtn === 'true' && el.getAttribute('aria-current') === 'page') ||
+    candidates[0]
+  );
 }
 
 function getScrollParent(el: HTMLElement | null): HTMLElement | null {
@@ -53,7 +84,7 @@ export function focusElementForTv(el: HTMLElement | null | undefined): boolean {
     el.focus();
   }
   try {
-    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
   } catch {
     el.scrollIntoView(false);
   }
@@ -68,11 +99,7 @@ export function findNextFocusableInDirection(
   if (candidates.length === 0) return null;
 
   if (!current || !isElementVisible(current)) {
-    return (
-      candidates.find((el) => el.dataset.selected === 'true') ||
-      candidates.find((el) => el.id === 'wizard-video-player') ||
-      candidates[0]
-    );
+    return findPreferredInitialTvFocus();
   }
 
   const curRect = current.getBoundingClientRect();
@@ -122,7 +149,6 @@ export function findNextFocusableInDirection(
     const sameScrollContainer =
       curScrollParent !== null && candScrollParent === curScrollParent;
 
-    // Strongly prefer items in the same scrollable column for up/down, and overlapping alignment
     const containerBonus =
       (direction === 'up' || direction === 'down') && sameScrollContainer ? 0.55 : 1.0;
     const alignBonus = overlapsOrtho ? 0.65 : 1.35;

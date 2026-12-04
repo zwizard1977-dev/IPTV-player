@@ -164,7 +164,7 @@
     color: var(--sv-text);
     transition: background-color 180ms ease, color 180ms ease;
     overflow-x: clip;
-    min-height: 100vh;
+    min-height: 100dvh;
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -193,14 +193,30 @@
     outline-offset: 2px;
   }
 
-  html.tv-remote-mode button:focus-visible,
-  html.tv-remote-mode a:focus-visible,
-  html.tv-remote-mode input:focus-visible,
-  html.tv-remote-mode select:focus-visible,
-  html.tv-remote-mode [tabindex]:focus-visible {
-    outline: 3px solid var(--sv-accent-hover);
-    outline-offset: 2px;
-    box-shadow: 0 0 0 4px var(--sv-accent-soft);
+  /* Crucial for Android TV / WebView: JS el.focus() triggers :focus (often NOT :focus-visible) */
+  html.tv-remote-mode button:focus,
+  html.tv-remote-mode a:focus,
+  html.tv-remote-mode input:focus,
+  html.tv-remote-mode select:focus,
+  html.tv-remote-mode textarea:focus,
+  html.tv-remote-mode [role="button"]:focus,
+  html.tv-remote-mode [tabindex]:focus {
+    outline: 2.5px solid #ffffff !important;
+    outline-offset: -2px;
+    box-shadow:
+      0 0 0 3px var(--sv-accent-hover),
+      0 0 16px rgba(59, 130, 246, 0.45) !important;
+    position: relative;
+    z-index: 5;
+  }
+
+  html.tv-remote-mode [data-channel-row="true"]:focus {
+    background-color: rgba(59, 130, 246, 0.22);
+  }
+
+  html.tv-remote-mode [data-category-btn="true"]:focus,
+  html.tv-remote-mode [data-source-btn="true"]:focus {
+    transform: translateX(2px);
   }
 }
 

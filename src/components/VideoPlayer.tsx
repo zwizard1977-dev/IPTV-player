@@ -117,6 +117,59 @@ export interface QuickDrawerChannelItem {
   isFavorite?: boolean;
 }
 
+interface WizardAndroidNativeBridge {
+  getPlatform?: () => string;
+  playNativeStream?: (
+    url: string,
+    title: string,
+    channelNum: number,
+    formatHint: string,
+    epgNow: string,
+    epgNext: string,
+    isLive: boolean,
+  ) => void;
+  updateNativeStreamMeta?: (
+    title: string,
+    channelNum: number,
+    epgNow: string,
+    epgNext: string,
+  ) => void;
+  stopNativeStream?: () => void;
+  retryNativeStream?: () => void;
+  setNativePlayerBounds?: (
+    leftPx: number,
+    topPx: number,
+    widthPx: number,
+    heightPx: number,
+    visible: boolean,
+  ) => void;
+  setNativeFullscreen?: (fullscreen: boolean) => void;
+  toggleNativePlayPause?: () => void;
+  setNativeMuted?: (muted: boolean) => void;
+  seekNativeToMs?: (positionMs: number) => void;
+  seekNativeRelativeMs?: (deltaMs: number) => void;
+}
+
+interface NativePlayerStatePayload {
+  active?: boolean;
+  url?: string;
+  isPlaying?: boolean;
+  isBuffering?: boolean;
+  isFullscreen?: boolean;
+  isMuted?: boolean;
+  videoWidth?: number;
+  videoHeight?: number;
+  currentTimeSec?: number;
+  durationSec?: number;
+  error?: string;
+}
+
+function getNativeBridge(): WizardAndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as Window & { WizardAndroidTV?: WizardAndroidNativeBridge };
+  return win.WizardAndroidTV ?? null;
+}
+
 interface VideoPlayerProps {
   channel: Channel | null;
   channelNumber?: number;
@@ -206,6 +259,7 @@ export function VideoPlayer({
   const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const upscalerRef = useRef<VideoUpscalerHandle | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const nativeSurfaceRef = useRef<HTMLDivElement | null>(null);
   const epgOverlayRef = useRef<HTMLDivElement | null>(null);
   const epgDescRef = useRef<HTMLDivElement | null>(null);
   const quickDrawerRef = useRef<HTMLDivElement | null>(null);
@@ -213,6 +267,7 @@ export function VideoPlayer({
   const dashRef = useRef<dashjs.MediaPlayerClass | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
   const shakaRef = useRef<shaka.Player | null>(null);
+  const hasNativeExoPlayer = Boolean(getNativeBridge()?.playNativeStream);
 
   const [playbackChannel, setPlaybackChannel] = useState<Channel | null>(channel);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -263,6 +318,7 @@ export function VideoPlayer({
   } | null>(null);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+  const [nativeAndroidFullscreen, setNativeAndroidFullscreen] = useState(false);
   const [osdVisible, setOsdVisible] = useState(false);
   const [piconStage, setPiconStage] = useState<'primary' | 'proxy' | 'epg' | 'none'>('primary');
   const [epgTick, setEpgTick] = useState(() => Date.now());
@@ -494,6 +550,97 @@ export function VideoPlayer({
   }, [isPseudoFullscreen]);
 
   useEffect(() => {
+    if (!hasNativeExoPlayer) return;
+    const onNativeState = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativePlayerStatePayload>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      setIsPlaying(Boolean(detail.isPlaying));
+      setIsBuffering(Boolean(detail.isBuffering));
+      setNativeAndroidFullscreen(Boolean(detail.isFullscreen));
+      if (typeof detail.isMuted === 'boolean') setIsMuted(detail.isMuted);
+      if (
+        typeof detail.videoWidth === 'number' &&
+        typeof detail.videoHeight === 'number' &&
+        detail.videoWidth > 0 &&
+        detail.videoHeight > 0
+      ) {
+        setVideoDims({ width: detail.videoWidth, height: detail.videoHeight });
+      }
+      if (typeof detail.currentTimeSec === 'number' && Number.isFinite(detail.currentTimeSec)) {
+        setCurrentTime(detail.currentTimeSec);
+      }
+      if (typeof detail.durationSec === 'number' && Number.isFinite(detail.durationSec)) {
+        setDuration(detail.durationSec);
+      }
+      if (detail.error) {
+        setErrorMsg('Stream trenutačno nije dostupan na uređaju.');
+        setErrorDetail(detail.error);
+      } else {
+        setErrorMsg(null);
+        setErrorDetail(null);
+      }
+    };
+    window.addEventListener('wizard-native-player-state', onNativeState);
+    return () => {
+      window.removeEventListener('wizard-native-player-state', onNativeState);
+      getNativeBridge()?.stopNativeStream?.();
+    };
+  }, [hasNativeExoPlayer]);
+
+  useEffect(() => {
+    if (!hasNativeExoPlayer || !channel) return;
+    getNativeBridge()?.updateNativeStreamMeta?.(
+      channel.name,
+      channelNumber || 0,
+      currentProgram?.title || '',
+      nextProgram?.title || '',
+    );
+  }, [channel, channelNumber, currentProgram?.title, hasNativeExoPlayer, nextProgram?.title]);
+
+  useEffect(() => {
+    if (!hasNativeExoPlayer) return;
+    const bridge = getNativeBridge();
+    if (!bridge?.setNativePlayerBounds) return;
+
+    const syncBounds = () => {
+      const el = nativeSurfaceRef.current;
+      const modalOpen = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      if (!el || !channel || epgDetailsOpen || quickDrawerOpen || modalOpen || loadingEpisodes) {
+        bridge.setNativePlayerBounds?.(0, 0, 0, 0, false);
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      const l = Math.round(rect.left * dpr);
+      const t = Math.round(rect.top * dpr);
+      const inViewport = rect.bottom > 0 && rect.top < window.innerHeight && w > 24 && h > 24;
+      bridge.setNativePlayerBounds?.(l, t, w, h, inViewport);
+    };
+
+    syncBounds();
+    const raf = window.requestAnimationFrame(syncBounds);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && nativeSurfaceRef.current) {
+      ro = new ResizeObserver(syncBounds);
+      ro.observe(nativeSurfaceRef.current);
+    }
+    const mut = new MutationObserver(syncBounds);
+    mut.observe(document.body, { childList: true, subtree: false });
+
+    window.addEventListener('resize', syncBounds);
+    document.addEventListener('scroll', syncBounds, true);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      mut.disconnect();
+      window.removeEventListener('resize', syncBounds);
+      document.removeEventListener('scroll', syncBounds, true);
+    };
+  }, [channel, epgDetailsOpen, hasNativeExoPlayer, loadingEpisodes, quickDrawerOpen, seriesEpisodes.length]);
+
+  useEffect(() => {
     return () => {
       clearHoldTimers();
       if (holdPreviewClearRef.current !== null) {
@@ -632,6 +779,46 @@ export function VideoPlayer({
   const upscaleProxyWanted = activeUpscaleMode !== 'off';
 
   useEffect(() => {
+    if (hasNativeExoPlayer) {
+      const bridge = getNativeBridge();
+      setErrorMsg(null);
+      setErrorDetail(null);
+      if (!playbackChannel) {
+        setIsPlaying(false);
+        setIsBuffering(false);
+        bridge?.stopNativeStream?.();
+        return;
+      }
+      const streamUrl = effectiveUrlOverride || playbackChannel.url;
+      if (!streamUrl) {
+        setIsPlaying(false);
+        setIsBuffering(loadingEpisodes);
+        bridge?.stopNativeStream?.();
+        return;
+      }
+      const kind =
+        playbackChannel.contentType ||
+        detectContentType(playbackChannel.group, playbackChannel.url, playbackChannel.name);
+      const hint =
+        formatOverride && formatOverride !== 'auto'
+          ? formatOverride
+          : preferredFormat !== 'auto'
+            ? preferredFormat
+            : playbackChannel.format;
+      setResolvedFormat(hint);
+      setIsBuffering(true);
+      bridge?.playNativeStream?.(
+        streamUrl,
+        playbackChannel.name,
+        channelNumber || 0,
+        hint,
+        currentProgram?.title || '',
+        nextProgram?.title || '',
+        kind === 'live',
+      );
+      return;
+    }
+
     const video = videoRef.current;
     if (!video) return;
     let cancelled = false;
@@ -1440,9 +1627,9 @@ export function VideoPlayer({
     userAllCodecs,
   ]);
 
-  // If audio plays without video picture (e.g., HEVC/MPEG2 video + AAC audio), auto-switch to FFmpeg H.264 transcode
+  // If audio plays without video picture (e.g., HEVC/MPEG2 video + AAC audio), auto-switch to FFmpeg H.264 transcode (Web only)
   useEffect(() => {
-    if (!playbackChannel || autoTranscodeActive || transcodeFailedRef.current) return;
+    if (hasNativeExoPlayer || !playbackChannel || autoTranscodeActive || transcodeFailedRef.current) return;
     if (playerEngine === 'ffmpeg' || userAllCodecs) return;
     const checkTimer = window.setInterval(() => {
       const v = videoRef.current;
@@ -1453,11 +1640,16 @@ export function VideoPlayer({
       }
     }, 800);
     return () => window.clearInterval(checkTimer);
-  }, [autoTranscodeActive, playbackChannel, playerEngine, userAllCodecs]);
+  }, [autoTranscodeActive, hasNativeExoPlayer, playbackChannel, playerEngine, userAllCodecs]);
 
   const togglePlay = () => {
+    if (!channel) return;
+    if (hasNativeExoPlayer) {
+      getNativeBridge()?.toggleNativePlayPause?.();
+      return;
+    }
     const video = videoRef.current;
-    if (!video || !channel) return;
+    if (!video) return;
     if (video.paused) {
       video
         .play()
@@ -1470,8 +1662,15 @@ export function VideoPlayer({
   };
 
   const handleStop = () => {
+    if (!channel) return;
+    if (hasNativeExoPlayer) {
+      getNativeBridge()?.stopNativeStream?.();
+      setIsPlaying(false);
+      setCurrentTime(0);
+      return;
+    }
     const video = videoRef.current;
-    if (!video || !channel) return;
+    if (!video) return;
     video.pause();
     setIsPlaying(false);
     try {
@@ -1487,8 +1686,13 @@ export function VideoPlayer({
   };
 
   const handleSeekRelative = (deltaSeconds: number) => {
+    if (!channel) return;
+    if (hasNativeExoPlayer) {
+      getNativeBridge()?.seekNativeRelativeMs?.(Math.round(deltaSeconds * 1000));
+      return;
+    }
     const video = videoRef.current;
-    if (!video || !channel) return;
+    if (!video) return;
     const canSeekDirect =
       !transcodeActive &&
       ((Number.isFinite(video.duration) && video.duration > 0) ||
@@ -1626,6 +1830,12 @@ export function VideoPlayer({
   };
 
   const handleSeekBarChange = (nextSeconds: number) => {
+    if (hasNativeExoPlayer) {
+      const clamped = Math.max(0, Math.min(duration || nextSeconds, nextSeconds));
+      getNativeBridge()?.seekNativeToMs?.(Math.round(clamped * 1000));
+      setCurrentTime(clamped);
+      return;
+    }
     const video = videoRef.current;
     if (!video || !Number.isFinite(duration) || duration <= 0) return;
     const clamped = Math.max(0, Math.min(duration, nextSeconds));
@@ -1634,15 +1844,26 @@ export function VideoPlayer({
   };
 
   const toggleMute = () => {
+    if (hasNativeExoPlayer) {
+      const nextMuted = !isMuted;
+      getNativeBridge()?.setNativeMuted?.(nextMuted);
+      setIsMuted(nextMuted);
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     video.muted = !video.muted;
     setIsMuted(video.muted);
   };
 
-  const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
+  const isFullscreen = isNativeFullscreen || isPseudoFullscreen || nativeAndroidFullscreen;
 
   const enterFullscreen = () => {
+    if (hasNativeExoPlayer && channel) {
+      getNativeBridge()?.setNativeFullscreen?.(true);
+      setNativeAndroidFullscreen(true);
+      return;
+    }
     const el = containerRef.current;
     if (!el) return;
     if (typeof el.requestFullscreen === 'function') {
@@ -1656,6 +1877,11 @@ export function VideoPlayer({
   };
 
   const exitFullscreen = () => {
+    if (hasNativeExoPlayer) {
+      getNativeBridge()?.setNativeFullscreen?.(false);
+      setNativeAndroidFullscreen(false);
+      return;
+    }
     setIsPseudoFullscreen(false);
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -1856,9 +2082,25 @@ export function VideoPlayer({
     const onTvKey = (ev: Event) => {
       const key = (ev as CustomEvent<{ key?: string }>).detail?.key;
       if (!key) return;
-      if (key === 'play_pause' || key === 'play' || key === 'pause') {
+      if (key === 'enter_fullscreen') {
+        enterFullscreen();
+      } else if (key === 'native_exit_fullscreen') {
+        setNativeAndroidFullscreen(false);
+        containerRef.current?.focus();
+      } else if (key === 'native_open_list') {
+        setNativeAndroidFullscreen(false);
+        if (onFocusLeftFromPlayer) {
+          onFocusLeftFromPlayer();
+        }
+      } else if (key === 'play_pause' || key === 'play' || key === 'pause') {
         togglePlay();
         triggerOsd();
+      } else if (key === 'stop') {
+        handleStop();
+      } else if (key === 'seek_forward') {
+        handleSeekRelative(10);
+      } else if (key === 'seek_backward') {
+        handleSeekRelative(-10);
       } else if (key === 'channel_up') {
         if (onPreviousChannel) {
           onPreviousChannel();
@@ -2012,7 +2254,7 @@ export function VideoPlayer({
       className={`${
         isPseudoFullscreen
           ? 'fixed inset-0 z-50 w-screen h-screen bg-black overflow-hidden group outline-none'
-          : 'relative w-full aspect-video lg:max-h-[calc(100vh-280px)] bg-[#080B12] border sv-border rounded-xl overflow-hidden group outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]'
+          : 'relative w-full aspect-video md:max-h-[calc(100dvh-235px)] bg-[#080B12] border sv-border rounded-xl overflow-hidden group outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)] flex flex-col'
       } ${isFullscreen && !showControlsOverlay && isPlaying && !epgDetailsOpen ? 'cursor-none' : ''}`}
     >
       {!channel ? (
@@ -2055,6 +2297,143 @@ export function VideoPlayer({
             </div>
           </div>
         </div>
+      ) : hasNativeExoPlayer ? (
+        <>
+          <div
+            ref={nativeSurfaceRef}
+            onClick={enterFullscreen}
+            className="relative flex-1 min-h-0 w-full bg-black flex items-center justify-center cursor-pointer"
+          >
+            <div className="text-xs text-slate-500 select-none">
+              Wizard ExoPlayer
+            </div>
+          </div>
+
+          {/* Non-overlapping control strip under the native ExoPlayer surface */}
+          <div className="shrink-0 bg-[#0B101A] border-t sv-border px-3 py-1.5 flex flex-col gap-1.5">
+            {seriesEpisodes.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {seriesEpisodes.slice(0, 30).map((ep) => {
+                  const activeEp = selectedEpisodeId === ep.id;
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedEpisodeId(ep.id);
+                        setEffectiveUrlOverride(ep.url);
+                      }}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                        activeEp
+                          ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                          : 'bg-slate-900/80 border-slate-700 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      S{String(ep.season).padStart(2, '0')}E{String(ep.episodeNum).padStart(2, '0')}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {(contentType === 'vod' || contentType === 'series') && duration > 0 && (
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-slate-300 tabular-nums shrink-0">
+                  {formatMediaClock(currentTime)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={duration}
+                  step={1}
+                  value={Math.min(currentTime, duration)}
+                  onChange={(e) => handleSeekBarChange(Number(e.target.value))}
+                  aria-label="Pozicija reprodukcije"
+                  className="w-full h-1.5 accent-blue-500 bg-slate-700/80 rounded-lg cursor-pointer"
+                />
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                  {formatMediaClock(duration)}
+                </span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                {typeof channelNumber === 'number' && channelNumber > 0 && (
+                  <span className="font-mono text-xs font-semibold text-blue-300 tabular-nums shrink-0">
+                    {String(channelNumber).padStart(3, '0')}
+                  </span>
+                )}
+                <span className="text-xs sm:text-sm font-semibold text-white truncate">
+                  {channel.name}
+                </span>
+                {videoDims && formatResolutionBadge(videoDims.width, videoDims.height) && (
+                  <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums shrink-0">
+                    · {formatResolutionBadge(videoDims.width, videoDims.height)}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {(contentType === 'vod' || contentType === 'series') && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleSeekRelative(-10)}
+                      aria-label="Premotaj nazad 10s"
+                      className="px-2 py-1 min-h-[32px] rounded-md bg-slate-900 border border-slate-700 text-xs text-white"
+                    >
+                      -10s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSeekRelative(10)}
+                      aria-label="Premotaj naprijed 10s"
+                      className="px-2 py-1 min-h-[32px] rounded-md bg-slate-900 border border-slate-700 text-xs text-white"
+                    >
+                      +10s
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? 'Pauza' : 'Reproduciraj'}
+                  className="p-1.5 min-w-[34px] min-h-[32px] flex items-center justify-center rounded-md bg-slate-900 border border-slate-700 text-white"
+                >
+                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  aria-label={isMuted ? 'Uključi zvuk' : 'Isključi zvuk'}
+                  className="p-1.5 min-w-[34px] min-h-[32px] flex items-center justify-center rounded-md bg-slate-900 border border-slate-700 text-white"
+                >
+                  {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => getNativeBridge()?.retryNativeStream?.()}
+                  title="Ponovno učitaj stream"
+                  aria-label="Ponovno učitaj stream"
+                  className="p-1.5 min-w-[34px] min-h-[32px] flex items-center justify-center rounded-md bg-slate-900 border border-slate-700 text-white"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={enterFullscreen}
+                  title="Cijeli zaslon (OK)"
+                  aria-label="Cijeli zaslon"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Cijeli zaslon</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
       ) : (
         <>
           <video
@@ -2704,8 +3083,11 @@ export function VideoPlayer({
             </div>
           )}
 
-          {/* Full EPG Description & Upcoming Shows Overlay on Main Screen */}
-          {epgDetailsOpen && channel && (() => {
+        </>
+      )}
+
+      {/* Full EPG Description & Upcoming Shows Overlay on Main Screen */}
+      {epgDetailsOpen && channel && (() => {
             const safeIdx = Math.min(epgDetailIndex, Math.max(0, epgTimeline.length - 1));
             const selectedProg = epgTimeline[safeIdx] || currentProgram || null;
             const isLiveProg = Boolean(
@@ -2923,8 +3305,6 @@ export function VideoPlayer({
               </div>
             );
           })()}
-        </>
-      )}
     </div>
   );
 }

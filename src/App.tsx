@@ -67,8 +67,11 @@ import {
 import { buildEpgIndex, selectBestEpgForChannel } from './utils/epgMatcher';
 import {
   findNextFocusableInDirection,
+  findPreferredInitialTvFocus,
   focusElementForTv,
+  isElementVisible,
   isOkRemoteKey,
+  isTextInputElement,
   type NavDirection,
 } from './utils/tvSpatialNav';
 
@@ -558,9 +561,12 @@ function WizardIptvApp() {
   useEffect(() => {
     const safeTheme = sanitizeUiTheme(settings.uiTheme);
     const root = document.documentElement;
+    const isPackagedTv =
+      typeof window !== 'undefined' &&
+      Boolean((window as Window & { WizardAndroidTV?: unknown }).WizardAndroidTV);
     root.dataset.theme = safeTheme;
     root.classList.add('dark');
-    root.classList.toggle('tv-remote-mode', Boolean(settings.tvRemoteMode));
+    root.classList.toggle('tv-remote-mode', Boolean(settings.tvRemoteMode || isPackagedTv));
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
       metaTheme.setAttribute('content', THEME_META_COLORS[safeTheme] || '#070B12');
@@ -570,10 +576,195 @@ function WizardIptvApp() {
   useEffect(() => {
     const win = window as Window & {
       __wizardHandleTvBack?: () => boolean;
+      __wizardHandleRemoteKey?: (action: string) => boolean;
+      WizardAndroidTV?: {
+        setTextInputFocused?: (focused: boolean) => void;
+      };
     };
+    const isTvModeActive = Boolean(settings.tvRemoteMode || win.WizardAndroidTV);
+
+    const reportTextFocus = (el: Element | null) => {
+      try {
+        win.WizardAndroidTV?.setTextInputFocused?.(isTextInputElement(el));
+      } catch {
+        // ignore bridge unavailability
+      }
+    };
+
+    const handleSpatialMove = (activeTarget: HTMLElement | null, dir: NavDirection): boolean => {
+      const modalRoot = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+
+      // Top bar horizontal/down ergonomics when outside a modal
+      if (!modalRoot && activeTarget?.closest('[data-tv-zone="topbar"]')) {
+        const topButtons = Array.from(
+          document.querySelectorAll<HTMLElement>('[data-tv-zone="topbar"] [data-topbar-btn="true"]'),
+        ).filter((el) => isElementVisible(el));
+        const curIdx = topButtons.indexOf(activeTarget);
+        if (dir === 'left' || dir === 'right') {
+          if (curIdx >= 0) {
+            const nextIdx = dir === 'right' ? curIdx + 1 : curIdx - 1;
+            if (nextIdx >= 0 && nextIdx < topButtons.length) {
+              return focusElementForTv(topButtons[nextIdx]);
+            }
+            return true;
+          }
+        }
+        if (dir === 'down') {
+          const preferred = findPreferredInitialTvFocus();
+          if (preferred && !preferred.closest('[data-tv-zone="topbar"]')) {
+            return focusElementForTv(preferred);
+          }
+        }
+      }
+
+      const nextTarget = findNextFocusableInDirection(activeTarget, dir);
+      if (nextTarget) {
+        return focusElementForTv(nextTarget);
+      }
+      return false;
+    };
+
+    const handleUnifiedRemoteAction = (rawAction: string): boolean => {
+      const action = rawAction.trim().toLowerCase();
+
+      if (action === 'menu') {
+        handleSwitchTab(activeTab === 'sources' ? 'live' : 'sources');
+        return true;
+      }
+
+      if (
+        action === 'channel_up' ||
+        action === 'channel_down' ||
+        action === 'play_pause' ||
+        action === 'play' ||
+        action === 'pause' ||
+        action === 'stop' ||
+        action === 'info'
+      ) {
+        window.dispatchEvent(new CustomEvent('wizard-tv-key', { detail: { key: action } }));
+        return true;
+      }
+
+      if (action === 'back') {
+        if (win.__wizardHandleTvBack?.()) return true;
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl) {
+          const escEvent = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          });
+          activeEl.dispatchEvent(escEvent);
+          if (escEvent.defaultPrevented) return true;
+        }
+        if (activeTab !== 'live') {
+          handleSwitchTab('live');
+          return true;
+        }
+        return false;
+      }
+
+      const keySpecMap: Record<string, { key: string; code: string; keyCode: number }> = {
+        up: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+        down: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+        left: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+        right: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+        ok: { key: 'Enter', code: 'Enter', keyCode: 13 },
+      };
+      const spec = keySpecMap[action];
+      if (!spec) {
+        window.dispatchEvent(new CustomEvent('wizard-tv-key', { detail: { key: action } }));
+        return true;
+      }
+
+      const modalRoot = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+      let activeEl = document.activeElement as HTMLElement | null;
+
+      if (
+        !activeEl ||
+        activeEl === document.body ||
+        activeEl === document.documentElement ||
+        !isElementVisible(activeEl) ||
+        (modalRoot && !modalRoot.contains(activeEl))
+      ) {
+        const initialFocus = findPreferredInitialTvFocus();
+        if (initialFocus) {
+          focusElementForTv(initialFocus);
+          if (action !== 'ok') {
+            return true;
+          }
+          activeEl = initialFocus;
+        }
+      }
+
+      if (!activeEl) return false;
+
+      if (action === 'ok') {
+        const ev = new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        });
+        activeEl.dispatchEvent(ev);
+        if (!ev.defaultPrevented) {
+          if (isTextInputElement(activeEl)) {
+            activeEl.focus();
+          } else {
+            activeEl.click();
+          }
+        }
+        return true;
+      }
+
+      const navDir = action as NavDirection;
+      if (isTextInputElement(activeEl) && (navDir === 'left' || navDir === 'right')) {
+        return false;
+      }
+
+      const dirEv = new KeyboardEvent('keydown', {
+        key: spec.key,
+        code: spec.code,
+        keyCode: spec.keyCode,
+        which: spec.keyCode,
+        bubbles: true,
+        cancelable: true,
+      });
+      activeEl.dispatchEvent(dirEv);
+      if (dirEv.defaultPrevented) {
+        return true;
+      }
+
+      return handleSpatialMove(activeEl, navDir);
+    };
+
+    win.__wizardHandleRemoteKey = handleUnifiedRemoteAction;
+
     win.__wizardHandleTvBack = () => {
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => {});
+        return true;
+      }
+      const modalRoot = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+      if (modalRoot) {
+        const escEvent = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        });
+        modalRoot.dispatchEvent(escEvent);
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
         return true;
       }
       if (activeTab !== 'live') {
@@ -591,18 +782,11 @@ function WizardIptvApp() {
     };
 
     const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if (!settings.tvRemoteMode || e.defaultPrevented) return;
+      if (!isTvModeActive || e.defaultPrevented || !e.isTrusted) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName || '';
       const inputType = target instanceof HTMLInputElement ? target.type : '';
-      const isTextInput =
-        tag === 'TEXTAREA' ||
-        (tag === 'INPUT' &&
-          inputType !== 'checkbox' &&
-          inputType !== 'radio' &&
-          inputType !== 'button' &&
-          inputType !== 'submit' &&
-          inputType !== 'range');
+      const isTextInput = isTextInputElement(target);
 
       if (e.key === 'Escape' || (e.key === 'Backspace' && !isTextInput)) {
         if (document.fullscreenElement) return;
@@ -640,34 +824,55 @@ function WizardIptvApp() {
         return;
       }
 
-      const nextTarget = findNextFocusableInDirection(target, dir);
-      if (nextTarget) {
+      if (handleSpatialMove(target, dir)) {
         e.preventDefault();
-        focusElementForTv(nextTarget);
       }
     };
 
     const onFocusIn = (e: FocusEvent) => {
-      if (!settings.tvRemoteMode) return;
       const el = e.target as HTMLElement | null;
-      if (!el || el === document.body) return;
+      reportTextFocus(el);
+      if (!isTvModeActive || !el || el === document.body) return;
       try {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
       } catch {
         // ignore scroll errors
       }
     };
 
+    const onFocusOut = () => {
+      window.setTimeout(() => {
+        reportTextFocus(document.activeElement);
+      }, 0);
+    };
+
     window.addEventListener('wizard-tv-key', onTvKey);
     window.addEventListener('keydown', onGlobalKeyDown);
     document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
     return () => {
       delete win.__wizardHandleTvBack;
+      delete win.__wizardHandleRemoteKey;
       window.removeEventListener('wizard-tv-key', onTvKey);
       window.removeEventListener('keydown', onGlobalKeyDown);
       document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
     };
   }, [activeTab, handleSwitchTab, settings.tvRemoteMode]);
+
+  useEffect(() => {
+    const isTvModeActive =
+      settings.tvRemoteMode ||
+      Boolean((window as Window & { WizardAndroidTV?: unknown }).WizardAndroidTV);
+    if (!isTvModeActive) return;
+    const raf = window.requestAnimationFrame(() => {
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || active === document.body || !isElementVisible(active)) {
+        focusElementForTv(findPreferredInitialTvFocus());
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab, settings.tvRemoteMode]);
 
   useEffect(() => {
     if (sources.length === 0) {
@@ -2419,7 +2624,7 @@ function WizardIptvApp() {
   ];
 
   return (
-    <div className="min-h-screen sv-text flex flex-col relative">
+    <div className="min-h-dvh sm:h-dvh sm:overflow-hidden sv-text flex flex-col relative">
       {/* Earth & Space Orbital Backdrop with theme-aware contrast scrim */}
       <div
         className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
@@ -2440,15 +2645,19 @@ function WizardIptvApp() {
         />
       </div>
 
-      {/* Strict 3-zone Top Bar Contract with Tactile Nav Buttons */}
-      <header className="sticky top-0 z-30 sv-header backdrop-blur-md border-b sv-border">
-        <div className="w-full mx-auto px-3 sm:px-5 lg:px-6 py-2.5 flex items-center justify-between gap-3 sm:gap-4">
+      {/* Strict Non-Wrapping 3-zone Top Bar Contract */}
+      <header
+        data-tv-zone="topbar"
+        className="relative z-30 shrink-0 sv-header backdrop-blur-md border-b sv-border"
+      >
+        <div className="w-full mx-auto px-2.5 sm:px-4 lg:px-6 py-2 flex items-center justify-between gap-2 sm:gap-3">
           <button
             type="button"
+            data-topbar-btn="true"
             onClick={() => handleSwitchTab('live')}
-            className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left hover:opacity-90 transition-opacity"
+            className="inline-flex items-center gap-2 text-sm sm:text-base lg:text-lg font-bold tracking-tight sv-text whitespace-nowrap shrink-0 text-left hover:opacity-90 transition-opacity"
           >
-            <span className="w-7 h-7 rounded-lg sv-btn-tab-active flex items-center justify-center">
+            <span className="w-7 h-7 rounded-lg sv-btn-tab-active flex items-center justify-center shrink-0">
               <Tv className="w-4 h-4" />
             </span>
             <span>Wizard IPTV</span>
@@ -2456,7 +2665,7 @@ function WizardIptvApp() {
 
           <nav
             aria-label="Glavna navigacija"
-            className="hidden md:flex items-center gap-2 lg:gap-2.5 flex-wrap justify-center"
+            className="hidden sm:flex flex-1 min-w-0 items-center justify-center gap-1 md:gap-1.5 lg:gap-2 flex-nowrap overflow-x-auto scrollbar-none px-1"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -2465,8 +2674,10 @@ function WizardIptvApp() {
                 <button
                   key={item.id}
                   type="button"
+                  data-topbar-btn="true"
+                  aria-current={isActive ? 'page' : undefined}
                   onClick={() => handleSwitchTab(item.id)}
-                  className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs lg:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 lg:px-3.5 py-1.5 lg:py-2 min-h-[34px] lg:min-h-[38px] rounded-xl text-xs lg:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
                     isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
                   }`}
                 >
@@ -2480,9 +2691,10 @@ function WizardIptvApp() {
           <div className="flex items-center shrink-0">
             <button
               type="button"
+              data-topbar-btn="true"
               disabled={isRefreshing}
               onClick={handleRefreshAllSources}
-              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 min-h-[38px] text-xs font-semibold sv-btn-tab-active disabled:opacity-50 rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 lg:py-2 min-h-[34px] lg:min-h-[38px] text-xs font-semibold sv-btn-tab-active disabled:opacity-50 rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               <span>{isRefreshing ? 'Osvježavanje...' : 'Osvježi liste'}</span>
@@ -2490,8 +2702,8 @@ function WizardIptvApp() {
           </div>
         </div>
 
-        {/* Mobile & Tablet navigation row */}
-        <div className="md:hidden border-t sv-border px-3 py-2 flex items-center gap-2 overflow-x-auto scrollbar-none">
+        {/* Mobile navigation row (< 640px) */}
+        <div className="sm:hidden border-t sv-border px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto scrollbar-none">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -2499,8 +2711,10 @@ function WizardIptvApp() {
               <button
                 key={item.id}
                 type="button"
+                data-topbar-btn="true"
+                aria-current={isActive ? 'page' : undefined}
                 onClick={() => handleSwitchTab(item.id)}
-                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 min-h-[36px] rounded-xl whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 min-h-[34px] rounded-xl whitespace-nowrap shrink-0 ${
                   isActive ? 'sv-btn-tab-active' : 'sv-btn-tab'
                 }`}
               >
@@ -2512,7 +2726,13 @@ function WizardIptvApp() {
         </div>
       </header>
 
-      <main className="relative z-10 flex-1 w-full mx-auto px-3 sm:px-5 lg:px-6 py-3 sm:py-4 lg:py-5">
+      <main
+        className={`relative z-10 flex-1 min-h-0 w-full mx-auto px-2.5 sm:px-4 lg:px-6 py-2.5 sm:py-3.5 ${
+          activeTab === 'live'
+            ? 'overflow-y-auto md:overflow-hidden flex flex-col'
+            : 'overflow-y-auto'
+        }`}
+      >
         {(activeTab === 'live' || activeTab === 'vod' || activeTab === 'series') && (
           <LiveTvView
             mode={activeTab}
