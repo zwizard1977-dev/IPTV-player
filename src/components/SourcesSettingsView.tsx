@@ -21,6 +21,7 @@ import {
   Trash2,
   Tv,
   Unlock,
+  Wifi,
 } from 'lucide-react';
 import type { WebImportSessionInfo } from '../App';
 import type {
@@ -124,11 +125,27 @@ function formatExpiryMeta(expDateIso?: string): { text: string; tone: 'ok' | 'wa
   return { text: `Vrijedi do: ${dateLabel}`, tone: 'ok' };
 }
 
+type WizardTvBridgeObj = {
+  startLanPairing?: () => string;
+  stopLanPairing?: () => void;
+  getLanPairingStatus?: () => string;
+};
+
 type BackendWin = Window & {
   __WIZARD_IS_PACKAGED_TV__?: boolean;
   __WIZARD_GET_API_BASE__?: () => string;
   __WIZARD_SET_API_BASE__?: (url: string) => string;
+  WizardAndroidTV?: WizardTvBridgeObj;
 };
+
+interface LanPairingStatus {
+  ok: boolean;
+  url?: string;
+  host?: string;
+  port?: number;
+  expiresAt?: number;
+  error?: string;
+}
 
 const UI_THEME_OPTIONS: Array<{
   id: UiThemeId;
@@ -267,11 +284,19 @@ export function SourcesSettingsView({
   const [stAutoRefresh, setStAutoRefresh] = useState(true);
   const [stLockWithPin, setStLockWithPin] = useState(false);
 
-  // Web Import state
+  // Web Import state (Native LAN Wi-Fi + Cloud /web-unos)
+  const hasNativeLanPairing = Boolean(
+    typeof window !== 'undefined' && (window as BackendWin).WizardAndroidTV?.startLanPairing,
+  );
+  const [webChannelMode, setWebChannelMode] = useState<'lan' | 'cloud'>(() =>
+    hasNativeLanPairing ? 'lan' : 'cloud',
+  );
+  const [lanStatus, setLanStatus] = useState<LanPairingStatus | null>(null);
+  const [lanQrDataUrl, setLanQrDataUrl] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [creatingWebSession, setCreatingWebSession] = useState(false);
   const [pollingWebSession, setPollingWebSession] = useState(false);
-  const [copiedField, setCopiedField] = useState<'link' | 'mac' | 'key' | null>(null);
+  const [copiedField, setCopiedField] = useState<'link' | 'mac' | 'key' | 'lan_link' | null>(null);
   const [webSessionErr, setWebSessionErr] = useState<string | null>(null);
 
   // Playlist PIN setup/change state
@@ -315,7 +340,7 @@ export function SourcesSettingsView({
   )}&key=${encodeURIComponent(deviceIdentity.deviceKey)}`;
   const webImportAttemptedRef = useRef(false);
 
-  const handleCopyField = (field: 'link' | 'mac' | 'key', value: string) => {
+  const handleCopyField = (field: 'link' | 'mac' | 'key' | 'lan_link', value: string) => {
     navigator.clipboard
       ?.writeText(value)
       .then(() => {
@@ -323,6 +348,29 @@ export function SourcesSettingsView({
         window.setTimeout(() => setCopiedField(null), 2000);
       })
       .catch(() => {});
+  };
+
+  const startNativeLanPairing = () => {
+    const bridge = (window as BackendWin).WizardAndroidTV;
+    if (!bridge?.startLanPairing) return;
+    try {
+      const raw = bridge.startLanPairing();
+      const parsed = JSON.parse(raw) as LanPairingStatus;
+      setLanStatus(parsed);
+    } catch {
+      setLanStatus({ ok: false, error: 'Pokretanje lokalnog Wi-Fi poslužitelja nije uspjelo.' });
+    }
+  };
+
+  const stopNativeLanPairing = () => {
+    const bridge = (window as BackendWin).WizardAndroidTV;
+    try {
+      bridge?.stopLanPairing?.();
+    } catch {
+      // ignore
+    }
+    setLanStatus({ ok: false });
+    setLanQrDataUrl(null);
   };
 
   const triggerWebImportConnect = () => {
@@ -341,13 +389,63 @@ export function SourcesSettingsView({
   useEffect(() => {
     if (mode !== 'web_import') {
       webImportAttemptedRef.current = false;
+      if (hasNativeLanPairing) {
+        try {
+          (window as BackendWin).WizardAndroidTV?.stopLanPairing?.();
+        } catch {
+          // ignore
+        }
+        setLanStatus(null);
+        setLanQrDataUrl(null);
+      }
       return;
     }
+
+    if (hasNativeLanPairing && webChannelMode === 'lan') {
+      startNativeLanPairing();
+      return;
+    }
+
     if (webImportSession || creatingWebSession || webImportAttemptedRef.current) return;
     webImportAttemptedRef.current = true;
     triggerWebImportConnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, webImportSession]);
+  }, [mode, webChannelMode, webImportSession]);
+
+  useEffect(() => {
+    return () => {
+      if (hasNativeLanPairing) {
+        try {
+          (window as BackendWin).WizardAndroidTV?.stopLanPairing?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [hasNativeLanPairing]);
+
+  useEffect(() => {
+    const targetUrl = lanStatus?.ok && lanStatus.url ? lanStatus.url : '';
+    if (!targetUrl) {
+      setLanQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(targetUrl, {
+      width: 216,
+      margin: 2,
+      color: { dark: '#F8FAFC', light: '#0B0F17' },
+    })
+      .then((url) => {
+        if (!cancelled) setLanQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setLanQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lanStatus?.ok, lanStatus?.url]);
 
   useEffect(() => {
     if (!webImportUrl) {
@@ -944,159 +1042,281 @@ export function SourcesSettingsView({
 
         {mode === 'web_import' && (
           <div className="space-y-4">
-            <div className="p-4 rounded-xl sv-surface-alt border sv-border space-y-4">
-              <div className="flex flex-col sm:flex-row gap-5 items-center sm:items-start">
-                <div className="w-[172px] h-[172px] rounded-xl bg-[#0B0F17] border sv-border flex items-center justify-center shrink-0 overflow-hidden">
-                  {qrDataUrl ? (
-                    <img
-                      src={qrDataUrl}
-                      alt="QR kod za web sučelje"
-                      className="w-full h-full object-contain p-1.5"
-                    />
-                  ) : (
-                    <span className="text-xs text-slate-400 px-4 text-center">
-                      {creatingWebSession ? 'Generiranje QR koda...' : 'QR kod nije dostupan'}
-                    </span>
-                  )}
-                </div>
+            {hasNativeLanPairing && (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWebChannelMode('lan')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    webChannelMode === 'lan'
+                      ? 'sv-accent-bg border-blue-500'
+                      : 'sv-surface-alt sv-border sv-text-secondary sv-hover'
+                  }`}
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  Wi-Fi QR na TV-u (Preporučeno)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWebChannelMode('cloud')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    webChannelMode === 'cloud'
+                      ? 'sv-accent-bg border-blue-500'
+                      : 'sv-surface-alt sv-border sv-text-secondary sv-hover'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  Cloud Web Portal (MAC + Ključ)
+                </button>
+              </div>
+            )}
 
-                <div className="flex-1 min-w-0 w-full space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
-                      <div className="text-[11px] font-medium sv-text-muted">
-                        MAC adresa ovog uređaja
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <code className="text-sm sm:text-base font-bold font-mono sv-accent-text tracking-wide">
-                          {deviceIdentity.macAddress}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyField('mac', deviceIdentity.macAddress)}
-                          aria-label="Kopiraj MAC adresu"
-                          className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
-                        >
-                          {copiedField === 'mac' ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
-                      <div className="text-[11px] font-medium sv-text-muted">
-                        Posebni ključ uređaja
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <code className="text-sm sm:text-base font-bold font-mono sv-text tracking-[0.18em]">
-                          {deviceIdentity.deviceKey}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyField('key', deviceIdentity.deviceKey)}
-                          aria-label="Kopiraj posebni ključ"
-                          className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
-                        >
-                          {copiedField === 'key' ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
+            {hasNativeLanPairing && webChannelMode === 'lan' ? (
+              <div className="p-4 rounded-xl sv-surface-alt border sv-border space-y-4">
+                <div className="flex flex-col sm:flex-row gap-5 items-center sm:items-start">
+                  <div className="w-[184px] h-[184px] rounded-xl bg-[#0B0F17] border sv-border flex items-center justify-center shrink-0 overflow-hidden">
+                    {lanQrDataUrl ? (
+                      <img
+                        src={lanQrDataUrl}
+                        alt="Wi-Fi QR kod za Wizard IPTV"
+                        className="w-full h-full object-contain p-1.5"
+                      />
+                    ) : (
+                      <span className="text-xs text-slate-400 px-4 text-center">
+                        {lanStatus?.error || 'Pokrenite Wi-Fi poslužitelj za prikaz QR koda'}
+                      </span>
+                    )}
                   </div>
 
-                  <p className="text-xs sv-text-secondary leading-relaxed">
-                    Ova nasumična MAC adresa i posebni ključ vezani su isključivo uz ovu instalaciju (na drugom uređaju automatski se dodjeljuju novi MAC i ključ). Skenirajte QR kod ili otvorite web sučelje, unesite MAC i ključ te pošaljite M3U, Xtream ili Stalker listu izravno u Wizard IPTV.
-                  </p>
+                  <div className="flex-1 min-w-0 w-full space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-sm font-semibold sv-text">
+                        Izravni unos preko kućne Wi-Fi mreže
+                      </div>
+                      <span
+                        className={`text-[11px] font-semibold px-2.5 py-0.5 rounded shrink-0 ${
+                          lanStatus?.ok
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : 'bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {lanStatus?.ok ? 'Wi-Fi server aktivan (10 min)' : 'Nije pokrenuto'}
+                      </span>
+                    </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono sv-text-muted sv-surface border sv-border rounded-lg px-3 py-2 break-all">
-                    <span>{webImportBaseUrl}</span>
-                    <span
-                      className={`font-sans font-semibold px-2 py-0.5 rounded shrink-0 ${
-                        webImportSession
-                          ? 'bg-emerald-500/15 text-emerald-400'
-                          : creatingWebSession
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'bg-red-500/15 text-red-300'
-                      }`}
-                    >
-                      {webImportSession
-                        ? 'Portal aktivan'
-                        : creatingWebSession
-                          ? 'Spajanje...'
-                          : 'Nije spojeno'}
-                    </span>
-                  </div>
+                    <p className="text-xs sv-text-secondary leading-relaxed">
+                      Mobitel i TV Box moraju biti na istoj Wi-Fi mreži. Skenirajte QR kod kamerom mobitela ili otvorite adresu ispod u pregledniku, odaberite M3U, Xtream ili Stalker i kliknite Pošalji — lista ulazi izravno u Wizard IPTV bez vanjskog poslužitelja.
+                    </p>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <a
-                      href={webImportUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Otvori web sučelje
-                    </a>
+                    {lanStatus?.ok && lanStatus.url && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono sv-text sv-surface border sv-border rounded-lg px-3 py-2 break-all">
+                        <span>{lanStatus.url}</span>
+                      </div>
+                    )}
 
-                    <button
-                      type="button"
-                      onClick={() => handleCopyField('link', webImportUrl)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {copiedField === 'link' ? (
+                    {lanStatus?.error && (
+                      <div className="text-xs px-3 py-2 rounded-lg border bg-red-500/10 border-red-500/40 text-red-300">
+                        {lanStatus.error}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={startNativeLanPairing}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        {lanStatus?.ok ? 'Osvježi QR / Novi token' : 'Pokreni Wi-Fi QR'}
+                      </button>
+
+                      {lanStatus?.ok && lanStatus.url && (
                         <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          Kopirano
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          Kopiraj link
+                          <button
+                            type="button"
+                            onClick={() => handleCopyField('lan_link', lanStatus.url || '')}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {copiedField === 'lan_link' ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                Kopirano
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                Kopiraj Wi-Fi link
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={stopNativeLanPairing}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text-secondary rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Zaustavi
+                          </button>
                         </>
                       )}
-                    </button>
-
-                    {!webImportSession ? (
-                      <button
-                        type="button"
-                        disabled={creatingWebSession}
-                        onClick={triggerWebImportConnect}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${creatingWebSession ? 'animate-spin' : ''}`}
-                        />
-                        Ponovno poveži sesiju
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={pollingWebSession}
-                        onClick={() => {
-                          setPollingWebSession(true);
-                          onPollWebImportSession()
-                            .catch(() => {})
-                            .finally(() => setPollingWebSession(false));
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${pollingWebSession ? 'animate-spin' : ''}`}
-                        />
-                        Provjeri pristigle liste
-                      </button>
-                    )}
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-4 rounded-xl sv-surface-alt border sv-border space-y-4">
+                <div className="flex flex-col sm:flex-row gap-5 items-center sm:items-start">
+                  <div className="w-[172px] h-[172px] rounded-xl bg-[#0B0F17] border sv-border flex items-center justify-center shrink-0 overflow-hidden">
+                    {qrDataUrl ? (
+                      <img
+                        src={qrDataUrl}
+                        alt="QR kod za web sučelje"
+                        className="w-full h-full object-contain p-1.5"
+                      />
+                    ) : (
+                      <span className="text-xs text-slate-400 px-4 text-center">
+                        {creatingWebSession ? 'Generiranje QR koda...' : 'QR kod nije dostupan'}
+                      </span>
+                    )}
+                  </div>
 
-            {webSessionErr && (
+                  <div className="flex-1 min-w-0 w-full space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
+                        <div className="text-[11px] font-medium sv-text-muted">
+                          MAC adresa ovog uređaja
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <code className="text-sm sm:text-base font-bold font-mono sv-accent-text tracking-wide">
+                            {deviceIdentity.macAddress}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyField('mac', deviceIdentity.macAddress)}
+                            aria-label="Kopiraj MAC adresu"
+                            className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
+                          >
+                            {copiedField === 'mac' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-lg sv-surface border sv-border space-y-1">
+                        <div className="text-[11px] font-medium sv-text-muted">
+                          Posebni ključ uređaja
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <code className="text-sm sm:text-base font-bold font-mono sv-text tracking-[0.18em]">
+                            {deviceIdentity.deviceKey}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyField('key', deviceIdentity.deviceKey)}
+                            aria-label="Kopiraj posebni ključ"
+                            className="p-1.5 rounded sv-surface-alt sv-hover border sv-border sv-text-secondary shrink-0"
+                          >
+                            {copiedField === 'key' ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="text-xs sv-text-secondary leading-relaxed">
+                      Ova nasumična MAC adresa i posebni ključ vezani su isključivo uz ovu instalaciju (na drugom uređaju automatski se dodjeljuju novi MAC i ključ). Skenirajte QR kod ili otvorite web sučelje, unesite MAC i ključ te pošaljite M3U, Xtream ili Stalker listu izravno u Wizard IPTV.
+                    </p>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono sv-text-muted sv-surface border sv-border rounded-lg px-3 py-2 break-all">
+                      <span>{webImportBaseUrl}</span>
+                      <span
+                        className={`font-sans font-semibold px-2 py-0.5 rounded shrink-0 ${
+                          webImportSession
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : creatingWebSession
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-red-500/15 text-red-300'
+                        }`}
+                      >
+                        {webImportSession
+                          ? 'Portal aktivan'
+                          : creatingWebSession
+                            ? 'Spajanje...'
+                            : 'Nije spojeno'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={webImportUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-medium sv-accent-bg rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Otvori web sučelje
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={() => handleCopyField('link', webImportUrl)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {copiedField === 'link' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            Kopirano
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            Kopiraj link
+                          </>
+                        )}
+                      </button>
+
+                      {!webImportSession ? (
+                        <button
+                          type="button"
+                          disabled={creatingWebSession}
+                          onClick={triggerWebImportConnect}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${creatingWebSession ? 'animate-spin' : ''}`}
+                          />
+                          Ponovno poveži sesiju
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={pollingWebSession}
+                          onClick={() => {
+                            setPollingWebSession(true);
+                            onPollWebImportSession()
+                              .catch(() => {})
+                              .finally(() => setPollingWebSession(false));
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium sv-surface sv-hover border sv-border sv-text rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${pollingWebSession ? 'animate-spin' : ''}`}
+                          />
+                          Provjeri pristigle liste
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {webSessionErr && webChannelMode === 'cloud' && (
               <div className="text-xs px-3.5 py-2.5 rounded-lg border bg-red-500/10 border-red-500/40 text-red-300">
                 {webSessionErr}
               </div>

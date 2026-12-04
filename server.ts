@@ -3853,22 +3853,46 @@ async function startServer() {
     res.json({ ok: true, remaining: sess.items.length });
   });
 
-  app.post('/api/web-import/submit', (req, res) => {
+  interface WebImportSubmissionInput {
+    macAddress?: string;
+    deviceKey?: string;
+    code?: string;
+    stalkerMacAddress?: string;
+    sourceType?: string;
+    type?: string;
+    name?: string;
+    url?: string;
+    serverUrl?: string;
+    m3uUrl?: string;
+    username?: string;
+    password?: string;
+    epgUrl?: string;
+    rawM3uContent?: string;
+    lockWithPin?: boolean | string;
+  }
+
+  function isValidHttpUrlStrict(raw: string): boolean {
+    try {
+      const parsed = new URL(raw.trim());
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function escapeWebHtml(val: string): string {
+    return String(val || '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function processWebImportSubmission(
+    body: WebImportSubmissionInput,
+  ): { ok: true; itemId: string; macAddress: string; deviceKey: string; message: string } | { ok: false; status: number; error: string } {
     pruneWebImportSessions();
-    const body = (req.body || {}) as {
-      macAddress?: string;
-      deviceKey?: string;
-      code?: string;
-      stalkerMacAddress?: string;
-      sourceType?: 'm3u_url' | 'm3u_file' | 'xtream' | 'stalker';
-      name?: string;
-      url?: string;
-      username?: string;
-      password?: string;
-      epgUrl?: string;
-      rawM3uContent?: string;
-      lockWithPin?: boolean;
-    };
 
     const normalizedSubmittedMac = normalizeMacAddress(body.macAddress);
     const targetMacNorm = normalizeMacLookupKey(body.macAddress);
@@ -3880,12 +3904,12 @@ async function startServer() {
       sess = webImportSessionsByMac.get(targetMacNorm);
       if (!sess) {
         if (providedKey.length < 6) {
-          res.status(400).json({
+          return {
+            ok: false,
+            status: 400,
             error: 'Unesite posebni ključ uređaja (najmanje 6 znakova) iz Wizard IPTV aplikacije.',
-          });
-          return;
+          };
         }
-        // Auto-queue for valid (macAddress, deviceKey) even if server restarted before TV polled
         const now = Date.now();
         let code = providedKey.slice(0, 8);
         if (webImportSessionsByCode.has(code)) {
@@ -3903,71 +3927,103 @@ async function startServer() {
         webImportSessionsByCode.set(code, sess);
         webImportSessionsByMac.set(targetMacNorm, sess);
       } else if (!verifySessionToken(sess.deviceKey, providedKey)) {
-        res.status(403).json({
+        return {
+          ok: false,
+          status: 403,
           error: 'Neispravan posebni ključ (kod) za navedenu MAC adresu uređaja.',
-        });
-        return;
+        };
       }
     } else if (providedCode) {
       sess = webImportSessionsByCode.get(providedCode);
       if (!sess) {
-        res.status(404).json({
+        return {
+          ok: false,
+          status: 404,
           error: 'Unesite valjanu MAC adresu uređaja i posebni ključ iz Wizard IPTV aplikacije.',
-        });
-        return;
+        };
       }
     } else {
-      res.status(400).json({
+      return {
+        ok: false,
+        status: 400,
         error: 'MAC adresa uređaja i posebni ključ (kod) su obavezni.',
-      });
-      return;
+      };
     }
 
     if (sess.items.length >= 20) {
-      res.status(429).json({ error: 'Red čekanja za ovaj uređaj je pun. Pričekajte uvoz u aplikaciji.' });
-      return;
+      return {
+        ok: false,
+        status: 429,
+        error: 'Red čekanja za ovaj uređaj je pun. Pričekajte uvoz u aplikaciji.',
+      };
     }
 
-    const sourceType = body.sourceType;
-    if (!sourceType || !['m3u_url', 'm3u_file', 'xtream', 'stalker'].includes(sourceType)) {
-      res.status(400).json({ error: 'Odaberite ispravnu vrstu izvora (M3U, Xtream ili Stalker).' });
-      return;
+    const rawType = String(body.sourceType || body.type || '').trim().toLowerCase();
+    const sourceType: WebImportItem['sourceType'] | null =
+      rawType === 'm3u' || rawType === 'm3u_url'
+        ? 'm3u_url'
+        : rawType === 'm3u_file'
+          ? 'm3u_file'
+          : rawType === 'xtream'
+            ? 'xtream'
+            : rawType === 'stalker'
+              ? 'stalker'
+              : null;
+
+    if (!sourceType) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Odaberite ispravnu vrstu izvora (M3U, Xtream ili Stalker).',
+      };
     }
 
     const cleanName = String(body.name || '').trim().slice(0, 120);
-    const cleanUrl = String(body.url || '').trim().slice(0, 1500);
+    const cleanUrl = String(body.url || body.m3uUrl || body.serverUrl || '').trim().slice(0, 1500);
     const cleanEpg = String(body.epgUrl || '').trim().slice(0, 1500);
     const cleanUser = String(body.username || '').trim().slice(0, 120);
     const cleanPass = String(body.password || '').trim().slice(0, 120);
     const cleanStalkerMac =
       normalizeMacAddress(body.stalkerMacAddress) || sess.macAddress;
     const rawM3u = String(body.rawM3uContent || '').trim().slice(0, 400000);
+    const lockWithPin =
+      body.lockWithPin === true ||
+      body.lockWithPin === '1' ||
+      body.lockWithPin === 'on' ||
+      body.lockWithPin === 'true';
 
     if (sourceType === 'm3u_url') {
-      if (!/^https?:\/\/.+/i.test(cleanUrl)) {
-        res.status(400).json({ error: 'Unesite ispravan M3U URL (http:// ili https://).' });
-        return;
+      if (!isValidHttpUrlStrict(cleanUrl)) {
+        return { ok: false, status: 400, error: 'Unesite ispravan M3U URL (http:// ili https://).' };
       }
     } else if (sourceType === 'm3u_file') {
       if (!rawM3u || (!rawM3u.includes('#EXTM3U') && !rawM3u.includes('http'))) {
-        res.status(400).json({ error: 'Zalijepite važeći M3U sadržaj s #EXTM3U ili stream linkovima.' });
-        return;
+        return {
+          ok: false,
+          status: 400,
+          error: 'Zalijepite važeći M3U sadržaj s #EXTM3U ili stream linkovima.',
+        };
       }
     } else if (sourceType === 'xtream') {
-      if (!/^https?:\/\/.+/i.test(cleanUrl) || !cleanUser || !cleanPass) {
-        res.status(400).json({ error: 'Xtream poslužitelj, korisničko ime i lozinka su obavezni.' });
-        return;
+      if (!isValidHttpUrlStrict(cleanUrl) || !cleanUser || !cleanPass) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Xtream poslužitelj, korisničko ime i lozinka su obavezni.',
+        };
       }
     } else if (sourceType === 'stalker') {
-      if (!/^https?:\/\/.+/i.test(cleanUrl) || !/^([0-9A-Z]{2}:){5}[0-9A-Z]{2}$/.test(cleanStalkerMac)) {
-        res.status(400).json({ error: 'Unesite ispravan Stalker URL i MAC adresu (npr. ZW:IZ:A1:XX:XX:XX).' });
-        return;
+      if (!isValidHttpUrlStrict(cleanUrl) || !/^([0-9A-Z]{2}:){5}[0-9A-Z]{2}$/.test(cleanStalkerMac)) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Unesite ispravan Stalker URL i MAC adresu (npr. ZW:IZ:A1:XX:XX:XX).',
+        };
       }
     }
 
-    if (cleanEpg && !/^https?:\/\/.+/i.test(cleanEpg)) {
-      res.status(400).json({ error: 'EPG URL mora započinjati s http:// ili https://.' });
-      return;
+    if (cleanEpg && !isValidHttpUrlStrict(cleanEpg)) {
+      return { ok: false, status: 400, error: 'EPG URL mora započinjati s http:// ili https://.' };
     }
 
     const item: WebImportItem = {
@@ -3986,18 +4042,159 @@ async function startServer() {
       macAddress: sourceType === 'stalker' ? cleanStalkerMac : undefined,
       epgUrl: cleanEpg || undefined,
       rawM3uContent: rawM3u || undefined,
-      lockWithPin: Boolean(body.lockWithPin),
+      lockWithPin,
       createdAt: Date.now(),
     };
 
     sess.items.push(item);
     sess.expiresAt = Date.now() + WEB_IMPORT_TTL_MS;
     saveWebImportSessionsToDisk();
-    res.json({
+    return {
       ok: true,
       itemId: item.id,
+      macAddress: sess.macAddress,
+      deviceKey: sess.deviceKey,
       message: `Poslano u Wizard IPTV (${sess.macAddress})! Lista se učitava na uređaju.`,
+    };
+  }
+
+  function companionPageStyles(): string {
+    return `
+      *{box-sizing:border-box}
+      :root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#eff2f8;background:#070B12}
+      body{margin:0;min-height:100vh;min-height:100svh;padding:32px 18px;background:radial-gradient(ellipse at 50% 0,rgba(37,99,235,.18),transparent 65%);-webkit-font-smoothing:antialiased}
+      main{max-width:590px;margin:0 auto}
+      .brand{display:flex;align-items:center;gap:11px;font-size:20px;font-weight:750;letter-spacing:-.4px;margin-bottom:28px}
+      .brand-mark{display:grid;place-items:center;width:40px;height:40px;border-radius:12px;color:#dbeafe;background:linear-gradient(140deg,#3b82f6,#1d4ed8);box-shadow:0 4px 20px rgba(37,99,235,.32)}
+      .brand-mark svg{width:26px;height:26px}
+      header{margin-bottom:22px}
+      .eyebrow{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#93c5fd;margin-bottom:10px}
+      .status-dot{height:7px;width:7px;border-radius:50%;background:#3b82f6;box-shadow:0 0 10px rgba(59,130,246,.8)}
+      h1{font-size:clamp(24px,5vw,32px);line-height:1.2;letter-spacing:-.7px;margin:0 0 8px;font-weight:750;overflow-wrap:anywhere}
+      p{font-size:14px;line-height:1.6;color:#94a3b8;margin:0}
+      .form-card{background:linear-gradient(145deg,#131926,#0e131e);border:1px solid #243044;border-radius:20px;box-shadow:0 24px 70px rgba(0,0,0,.45);overflow:hidden}
+      .pair-section{padding:18px 24px;background:rgba(15,23,42,.65);border-bottom:1px solid #243044;display:grid;grid-template-columns:1.2fr 1fr;gap:14px}
+      .source-section{padding:18px 24px;background:rgba(255,255,255,.02);border-bottom:1px solid #243044}
+      .details-section{padding:8px 24px 6px}
+      label{display:block;margin:16px 0 7px;font-size:12px;font-weight:600;color:#cbd5e1;letter-spacing:.2px}
+      .pair-section label,.source-section label{margin-top:0}
+      input,select,textarea{display:block;width:100%;min-width:0;min-height:48px;padding:12px 14px;border-radius:10px;border:1px solid #2d3a4f;background:#0a0e17;color:#f1f5f9;font:inherit;font-size:15px;transition:border-color .15s,box-shadow .15s}
+      textarea{min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+      select{cursor:pointer}
+      .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+      .code-input{letter-spacing:.1em;text-transform:uppercase;font-weight:700;text-align:center}
+      input:focus-visible,select:focus-visible,textarea:focus-visible{outline:0;border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.2)}
+      .credentials-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+      .field-group{display:none}.field-group.active{display:block}
+      .field-group .hint{font-size:12px;margin-top:8px;color:#94a3b8}
+      .check{display:flex;align-items:center;gap:10px;margin:18px 0 10px;font-size:13px;color:#cbd5e1;cursor:pointer}
+      .check input{width:18px;height:18px;min-height:18px;margin:0}
+      .submit-section{padding:20px 24px 24px}
+      button,a.btn{display:flex;align-items:center;justify-content:center;gap:12px;width:100%;min-height:50px;padding:13px 20px;border:1px solid #60a5fa;border-radius:11px;background:linear-gradient(110deg,#3b82f6,#2563eb);color:#ffffff;font:inherit;font-weight:700;font-size:15px;cursor:pointer;text-decoration:none;box-shadow:0 6px 24px rgba(37,99,235,.28)}
+      button:hover,a.btn:hover{filter:brightness(1.08)}
+      .warning{display:flex;align-items:flex-start;gap:11px;border:1px solid rgba(245,158,11,.25);border-radius:12px;background:rgba(245,158,11,.06);padding:13px 15px;margin-top:18px}
+      .warning p{font-size:12px;line-height:1.55;color:#fcd34d}
+      .warning-icon{display:grid;place-items:center;flex-shrink:0;width:18px;height:18px;border:1px solid #fbbf24;border-radius:50%;font-size:11px;font-weight:700;color:#fbbf24;margin-top:2px}
+      footer{padding:18px 14px 0;color:#64748b;font-size:12px;line-height:1.6;text-align:center}
+      .result{text-align:center;padding:42px 24px}
+      .result p{max-width:440px;margin:0 auto 20px;color:#cbd5e1}
+      .result-icon{display:grid;place-items:center;width:62px;height:62px;margin:0 auto 20px;border-radius:50%;font-size:28px;font-weight:700}
+      .success{color:#6ee7b7;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.45)}
+      .failure{color:#fca5a5;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.45)}
+      @media(max-width:520px){.pair-section,.credentials-row{grid-template-columns:1fr;gap:10px}}
+    `;
+  }
+
+  function companionBrandHeader(): string {
+    return `<div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M7 9h18v11H7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m14 11.8 6 3.2-6 3.2v-6.4Z" fill="currentColor"/><path d="M12 24h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><span>Wizard IPTV</span></div>`;
+  }
+
+  function renderWebResultPage(opts: {
+    success: boolean;
+    title: string;
+    details: string;
+    retryHref?: string;
+    retryLabel?: string;
+  }): string {
+    const kind = opts.success ? 'success' : 'failure';
+    const icon = opts.success ? '&#10003;' : '!';
+    const btn = opts.retryHref
+      ? `<a class="btn" href="${escapeWebHtml(opts.retryHref)}">${escapeWebHtml(opts.retryLabel || 'Pokušaj ponovno')}</a>`
+      : '';
+    return `<!doctype html>
+<html lang="hr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#070B12" />
+  <title>${escapeWebHtml(opts.title)} — Wizard IPTV</title>
+  <style>${companionPageStyles()}</style>
+</head>
+<body>
+  <main>
+    ${companionBrandHeader()}
+    <section class="form-card result" role="${opts.success ? 'status' : 'alert'}">
+      <span class="result-icon ${kind}" aria-hidden="true">${icon}</span>
+      <h1>${escapeWebHtml(opts.title)}</h1>
+      <p>${escapeWebHtml(opts.details)}</p>
+      ${btn}
+    </section>
+  </main>
+</body>
+</html>`;
+  }
+
+  app.post('/api/web-import/submit', (req, res) => {
+    const result = processWebImportSubmission((req.body || {}) as WebImportSubmissionInput);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      itemId: result.itemId,
+      message: result.message,
     });
+  });
+
+  app.post('/web-unos/submit', express.urlencoded({ extended: false, limit: '512kb' }), (req, res) => {
+    const body = (req.body || {}) as WebImportSubmissionInput;
+    const result = processWebImportSubmission(body);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const macParam = normalizeMacAddress(body.macAddress);
+    const keyParam = normalizeDeviceKey(body.deviceKey || body.code);
+    const backHref =
+      macParam && keyParam
+        ? `/web-unos?mac=${encodeURIComponent(macParam)}&key=${encodeURIComponent(keyParam)}`
+        : '/web-unos';
+
+    if (!result.ok) {
+      res.status(result.status).send(
+        renderWebResultPage({
+          success: false,
+          title: 'Slanje nije uspjelo',
+          details: result.error,
+          retryHref: backHref,
+          retryLabel: 'Natrag na obrazac',
+        }),
+      );
+      return;
+    }
+
+    res.status(200).send(
+      renderWebResultPage({
+        success: true,
+        title: 'Poslano u Wizard IPTV!',
+        details: result.message,
+        retryHref: `/web-unos?mac=${encodeURIComponent(result.macAddress)}&key=${encodeURIComponent(result.deviceKey)}`,
+        retryLabel: 'Pošalji još jednu listu',
+      }),
+    );
   });
 
   app.get(['/web-unos', '/web-unos/:code'], (req, res) => {
@@ -4006,212 +4203,139 @@ async function startServer() {
     const prefilledKey = normalizeDeviceKey(
       req.query.key || req.params.code || req.query.code || '',
     );
-    const escAttr = (val: string) =>
-      val.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     res.send(`<!doctype html>
 <html lang="hr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#070B12" />
   <title>Wizard IPTV — Web unos lista i Stalker portala</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #070B12; color: #F1F5F9; padding: 16px; }
-    .wrap { max-width: 580px; margin: 0 auto; background: #121824; border: 1px solid #1E293B; border-radius: 16px; padding: 20px; }
-    h1 { margin: 0 0 6px; font-size: 19px; font-weight: 700; }
-    p.sub { margin: 0 0 18px; font-size: 13px; color: #94A3B8; line-height: 1.45; }
-    .pair-grid { display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 16px; background: #0B0F17; border: 1px solid #1E293B; border-radius: 12px; padding: 14px; }
-    @media (min-width: 520px) { .pair-grid { grid-template-columns: 1.2fr 1fr; } }
-    .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; background: #0B0F17; border: 1px solid #1E293B; padding: 4px; border-radius: 10px; margin-bottom: 16px; }
-    .tab { border: 0; background: transparent; color: #94A3B8; padding: 10px 6px; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer; min-height: 40px; }
-    .tab.active { background: #2563EB; color: #fff; }
-    .field { margin-bottom: 13px; }
-    .pair-grid .field { margin-bottom: 0; }
-    label { display: block; font-size: 12px; font-weight: 600; color: #CBD5E1; margin-bottom: 5px; }
-    input, textarea { width: 100%; background: #0B0F17; border: 1px solid #1E293B; color: #F8FAFC; border-radius: 9px; padding: 11px 12px; font-size: 14px; outline: none; min-height: 44px; }
-    input:focus, textarea:focus { border-color: #3B82F6; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .code-input { letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; text-align: center; font-size: 15px; }
-    .check { display: flex; align-items: center; gap: 9px; font-size: 13px; color: #CBD5E1; margin: 14px 0 18px; cursor: pointer; }
-    .check input { width: 18px; height: 18px; min-height: 18px; }
-    button.submit { width: 100%; background: #2563EB; color: #fff; border: 0; border-radius: 10px; padding: 13px; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 46px; }
-    button.submit:hover { background: #3B82F6; }
-    button.submit:disabled { opacity: 0.6; cursor: wait; }
-    .msg { margin-top: 14px; padding: 10px 12px; border-radius: 9px; font-size: 13px; display: none; }
-    .msg.ok { display: block; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); color: #6EE7B7; }
-    .msg.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #FCA5A5; }
-    .hidden { display: none; }
-  </style>
+  <style>${companionPageStyles()}</style>
 </head>
 <body>
-  <div class="wrap">
-    <h1>Wizard IPTV — Web unos lista</h1>
-    <p class="sub">Unesite MAC adresu uređaja i posebni ključ iz Wizard IPTV aplikacije kako biste s mobitela ili računala poslali M3U listu, Xtream Codes ili Stalker portal.</p>
+  <main>
+    ${companionBrandHeader()}
+    <header>
+      <span class="eyebrow"><span class="status-dot" aria-hidden="true"></span>Web unos na daljinu</span>
+      <h1>Pošaljite IPTV listu na uređaj</h1>
+      <p>Provjerite MAC adresu i posebni ključ iz Wizard IPTV aplikacije, odaberite vrstu izvora i pošaljite listu izravno s mobitela ili računala.</p>
+    </header>
 
-    <form id="webImportForm">
-      <div class="pair-grid">
-        <div class="field">
-          <label for="deviceMac">MAC adresa uređaja</label>
-          <input id="deviceMac" class="mono code-input" required maxlength="17" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+    <div class="form-card">
+      <form id="webImportForm" method="post" action="/web-unos/submit" accept-charset="utf-8">
+        <div class="pair-section">
+          <div>
+            <label for="deviceMac">MAC adresa uređaja</label>
+            <input id="deviceMac" name="macAddress" class="mono code-input" required maxlength="17" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escapeWebHtml(prefilledMac)}" />
+          </div>
+          <div>
+            <label for="deviceKey">Posebni ključ (kod)</label>
+            <input id="deviceKey" name="deviceKey" class="mono code-input" required maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Npr. A7K9P2M4" value="${escapeWebHtml(prefilledKey)}" />
+          </div>
         </div>
-        <div class="field">
-          <label for="deviceKey">Posebni ključ (kod)</label>
-          <input id="deviceKey" class="mono code-input" required maxlength="16" placeholder="Npr. A7K9P2M4" value="${escAttr(prefilledKey)}" />
-        </div>
-      </div>
 
-      <div class="tabs" role="tablist">
-        <button type="button" class="tab active" data-type="m3u_url">M3U URL</button>
-        <button type="button" class="tab" data-type="m3u_file">M3U Tekst</button>
-        <button type="button" class="tab" data-type="xtream">Xtream</button>
-        <button type="button" class="tab" data-type="stalker">Stalker</button>
-      </div>
+        <div class="source-section">
+          <label for="sourceType">Vrsta izvora</label>
+          <select id="sourceType" name="sourceType" onchange="updateType()">
+            <option value="xtream">Xtream Codes (Poslužitelj + Prijava)</option>
+            <option value="m3u_url" selected>M3U / M3U8 URL adresa</option>
+            <option value="m3u_file">M3U tekst (zalijepi listu)</option>
+            <option value="stalker">Stalker / Ministra Portal (MAC)</option>
+          </select>
+        </div>
 
-      <div class="field">
-        <label for="srcName">Naziv liste / portala</label>
-        <input id="srcName" placeholder="Npr. Glavna Lista ili MAG Portal" />
-      </div>
+        <div class="details-section">
+          <label for="srcName">Naziv liste / portala (opcionalno)</label>
+          <input id="srcName" name="name" autocomplete="off" placeholder="Npr. Glavna Lista ili MAG Portal" />
 
-      <div id="secM3uUrl">
-        <div class="field">
-          <label for="m3uUrl">M3U / M3U8 URL adresa</label>
-          <input id="m3uUrl" type="url" class="mono" placeholder="https://portal.hr/get.php?username=xxx&password=xxx&type=m3u_plus" />
-        </div>
-        <div class="field">
-          <label for="m3uEpg">EPG XMLTV URL (opcionalno)</label>
-          <input id="m3uEpg" type="url" class="mono" placeholder="Automatski xml_plus ako ostavite prazno" />
-        </div>
-      </div>
+          <div id="secM3uUrl" class="field-group active">
+            <label for="m3uUrl">M3U / M3U8 URL adresa</label>
+            <input id="m3uUrl" name="m3uUrl" type="url" inputmode="url" class="mono" autocapitalize="none" spellcheck="false" dir="ltr" placeholder="https://portal.hr/get.php?username=xxx&password=xxx&type=m3u_plus" />
+            <label for="m3uEpg">EPG XMLTV URL (opcionalno)</label>
+            <input id="m3uEpg" name="epgUrl" type="url" inputmode="url" class="mono" autocapitalize="none" spellcheck="false" dir="ltr" placeholder="Automatski xml_plus ako ostavite prazno" />
+          </div>
 
-      <div id="secM3uRaw" class="hidden">
-        <div class="field">
-          <label for="m3uRaw">Zalijepite M3U sadržaj (#EXTM3U)</label>
-          <textarea id="m3uRaw" rows="5" class="mono" placeholder="#EXTM3U&#10;#EXTINF:-1,HRT 1&#10;https://..."></textarea>
-        </div>
-      </div>
+          <div id="secM3uRaw" class="field-group">
+            <label for="m3uRaw">Zalijepite M3U sadržaj (#EXTM3U)</label>
+            <textarea id="m3uRaw" name="rawM3uContent" rows="5" class="mono" spellcheck="false" dir="ltr" placeholder="#EXTM3U&#10;#EXTINF:-1,HRT 1&#10;https://..." disabled></textarea>
+          </div>
 
-      <div id="secXtream" class="hidden">
-        <div class="field">
-          <label for="xtServer">Xtream poslužitelj (URL)</label>
-          <input id="xtServer" type="url" class="mono" placeholder="http://portal.hr:8080" />
-        </div>
-        <div class="field">
-          <label for="xtUser">Korisničko ime</label>
-          <input id="xtUser" class="mono" placeholder="korisnik" />
-        </div>
-        <div class="field">
-          <label for="xtPass">Lozinka</label>
-          <input id="xtPass" type="password" class="mono" placeholder="••••••••" />
-        </div>
-      </div>
+          <div id="secServer" class="field-group">
+            <label for="serverUrl">Poslužitelj / Portal URL</label>
+            <input id="serverUrl" name="serverUrl" type="url" inputmode="url" class="mono" autocapitalize="none" spellcheck="false" dir="ltr" placeholder="http://portal.hr:8080" disabled />
+            <div id="secXtreamCreds" class="credentials-row">
+              <div>
+                <label for="xtUser">Korisničko ime</label>
+                <input id="xtUser" name="username" class="mono" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="korisnik" disabled />
+              </div>
+              <div>
+                <label for="xtPass">Lozinka</label>
+                <input id="xtPass" name="password" type="password" class="mono" autocomplete="current-password" placeholder="••••••••" disabled />
+              </div>
+            </div>
+            <div id="secStalkerMac" class="field-group">
+              <label for="stMac">Stalker MAC adresa (ostavite prazno za MAC uređaja)</label>
+              <input id="stMac" name="stalkerMacAddress" class="mono code-input" autocapitalize="characters" spellcheck="false" dir="ltr" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escapeWebHtml(prefilledMac)}" disabled />
+              <p class="hint">Primjer portala: http://portal.hr/stalker_portal/c/portal.php</p>
+            </div>
+          </div>
 
-      <div id="secStalker" class="hidden">
-        <div class="field">
-          <label for="stPortal">Stalker / Ministra Portal URL</label>
-          <input id="stPortal" type="url" class="mono" placeholder="http://portal.hr/stalker_portal/c/portal.php" />
+          <label class="check">
+            <input id="lockWithPin" name="lockWithPin" type="checkbox" value="1" />
+            <span>Zaključaj ovu listu PIN-om nakon uvoza (ako je PIN postavljen)</span>
+          </label>
         </div>
-        <div class="field">
-          <label for="stMac">Stalker MAC adresa (ostavite prazno za MAC uređaja)</label>
-          <input id="stMac" class="mono" placeholder="ZW:IZ:A1:XX:XX:XX" value="${escAttr(prefilledMac)}" />
+
+        <div class="submit-section">
+          <button type="submit"><span>Pošalji u Wizard IPTV</span><span aria-hidden="true">&rarr;</span></button>
         </div>
-      </div>
+      </form>
+    </div>
 
-      <label class="check">
-        <input id="lockWithPin" type="checkbox" />
-        <span>Zaključaj ovu listu PIN-om nakon uvoza (ako je PIN postavljen)</span>
-      </label>
-
-      <button id="submitBtn" type="submit" class="submit">Pošalji u Wizard IPTV</button>
-      <div id="statusBox" class="msg"></div>
-    </form>
-  </div>
+    <aside class="warning">
+      <span class="warning-icon" aria-hidden="true">!</span>
+      <p>Podaci se prenose izravno vašem uparenom Wizard IPTV uređaju. Ako koristite kućni Wi-Fi na Android TV / Fire TV boxu, možete skenirati i lokalni Wi-Fi QR kod izravno bez interneta.</p>
+    </aside>
+    <footer>Wizard IPTV · M3U · Xtream Codes · Stalker Portal</footer>
+  </main>
 
   <script>
-    (function () {
-      var mode = 'm3u_url';
-      var tabs = document.querySelectorAll('.tab');
-      var secM3uUrl = document.getElementById('secM3uUrl');
-      var secM3uRaw = document.getElementById('secM3uRaw');
-      var secXtream = document.getElementById('secXtream');
-      var secStalker = document.getElementById('secStalker');
-      var statusBox = document.getElementById('statusBox');
-      var submitBtn = document.getElementById('submitBtn');
-
-      function switchMode(next) {
-        mode = next;
-        tabs.forEach(function (btn) {
-          btn.classList.toggle('active', btn.getAttribute('data-type') === next);
-        });
-        secM3uUrl.classList.toggle('hidden', next !== 'm3u_url');
-        secM3uRaw.classList.toggle('hidden', next !== 'm3u_file');
-        secXtream.classList.toggle('hidden', next !== 'xtream');
-        secStalker.classList.toggle('hidden', next !== 'stalker');
-        statusBox.className = 'msg';
-        statusBox.textContent = '';
+    function setGroup(id, active) {
+      var group = document.getElementById(id);
+      if (!group) return;
+      group.classList.toggle('active', active);
+      group.querySelectorAll('input,select,textarea').forEach(function (el) {
+        el.disabled = !active;
+      });
+    }
+    function updateType() {
+      var type = document.getElementById('sourceType').value;
+      setGroup('secM3uUrl', type === 'm3u_url');
+      setGroup('secM3uRaw', type === 'm3u_file');
+      setGroup('secServer', type === 'xtream' || type === 'stalker');
+      var creds = document.getElementById('secXtreamCreds');
+      if (creds) {
+        var isXtream = type === 'xtream';
+        creds.style.display = isXtream ? 'grid' : 'none';
+        creds.querySelectorAll('input').forEach(function (el) { el.disabled = !isXtream; });
       }
-
-      tabs.forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          switchMode(btn.getAttribute('data-type'));
-        });
+      setGroup('secStalkerMac', type === 'stalker');
+    }
+    var macInput = document.getElementById('deviceMac');
+    if (macInput) {
+      macInput.addEventListener('input', function () {
+        var clean = macInput.value.toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 12);
+        var pairs = clean.match(/.{1,2}/g);
+        macInput.value = pairs ? pairs.join(':') : clean;
       });
-
-      document.getElementById('webImportForm').addEventListener('submit', async function (e) {
-        e.preventDefault();
-        statusBox.className = 'msg';
-        statusBox.textContent = '';
-        submitBtn.disabled = true;
-
-        var macVal = document.getElementById('deviceMac').value.trim().toUpperCase();
-        var keyVal = document.getElementById('deviceKey').value.trim().toUpperCase();
-
-        var payload = {
-          macAddress: macVal,
-          deviceKey: keyVal,
-          sourceType: mode,
-          name: document.getElementById('srcName').value.trim(),
-          lockWithPin: document.getElementById('lockWithPin').checked
-        };
-
-        if (mode === 'm3u_url') {
-          payload.url = document.getElementById('m3uUrl').value.trim();
-          payload.epgUrl = document.getElementById('m3uEpg').value.trim();
-        } else if (mode === 'm3u_file') {
-          payload.rawM3uContent = document.getElementById('m3uRaw').value;
-        } else if (mode === 'xtream') {
-          payload.url = document.getElementById('xtServer').value.trim();
-          payload.username = document.getElementById('xtUser').value.trim();
-          payload.password = document.getElementById('xtPass').value.trim();
-        } else if (mode === 'stalker') {
-          payload.url = document.getElementById('stPortal').value.trim();
-          payload.stalkerMacAddress = (document.getElementById('stMac').value.trim() || macVal).toUpperCase();
-        }
-
-        try {
-          var res = await fetch('/api/web-import/submit', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          var data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Slanje nije uspjelo.');
-          statusBox.className = 'msg ok';
-          statusBox.textContent = data.message || 'Uspješno poslano!';
-          document.getElementById('srcName').value = '';
-          document.getElementById('m3uUrl').value = '';
-          document.getElementById('m3uEpg').value = '';
-          document.getElementById('m3uRaw').value = '';
-        } catch (err) {
-          statusBox.className = 'msg err';
-          statusBox.textContent = err && err.message ? err.message : 'Greška pri slanju.';
-        } finally {
-          submitBtn.disabled = false;
-        }
-      });
-    })();
+    }
+    updateType();
   </script>
 </body>
 </html>`);

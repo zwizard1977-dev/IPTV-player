@@ -463,6 +463,7 @@ function WizardIptvApp() {
   const inFlightEpgIdsRef = useRef<Set<string>>(new Set());
   const lastEpgFetchBySourceRef = useRef<Map<string, number>>(new Map());
   const smartEpgInFlightRef = useRef(false);
+  const webImportPollInFlightRef = useRef(false);
   const lastAutoSmartEpgKeyRef = useRef('');
   const hasAutoRefreshedOnStartRef = useRef(false);
   const hasHydratedEpgOnStartRef = useRef(false);
@@ -2058,115 +2059,145 @@ function WizardIptvApp() {
     return data;
   }, [deviceIdentity.deviceKey, deviceIdentity.macAddress]);
 
+  const importQueuedPlaylistItem = useCallback(
+    async (item: WebImportQueuedItem) => {
+      if (item.sourceType === 'm3u_url' && item.url) {
+        await handleAddM3uUrl({
+          name: item.name,
+          url: item.url,
+          epgUrl: item.epgUrl,
+          autoRefresh: true,
+          isLocked: item.lockWithPin,
+        });
+      } else if (item.sourceType === 'm3u_file' && item.rawM3uContent) {
+        const id = `webfile_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const parsed = parseM3uClient(item.rawM3uContent, id);
+        if (parsed.channels.length === 0) {
+          throw new Error('U zalijepljenoj M3U listi nisu pronađeni streamovi.');
+        }
+        const shouldLock = Boolean(item.lockWithPin && playlistPinConfigRef.current);
+        const src: PlaylistSource = {
+          id,
+          name: item.name,
+          sourceType: 'm3u_file',
+          epgUrl: item.epgUrl || parsed.detectedEpgUrl || undefined,
+          autoRefresh: false,
+          channelCount: parsed.channels.length,
+          lastRefreshedIso: new Date().toISOString(),
+          rawM3uContent: item.rawM3uContent.slice(0, 400000),
+          isLocked: shouldLock,
+        };
+        loadedSourceIdsRef.current.add(id);
+        setSources((prev) => [...prev, src]);
+        setChannels((prev) => [...prev, ...parsed.channels]);
+        setSelectedSourceId(id);
+        if (!shouldLock && parsed.channels[0]) setActiveChannel(parsed.channels[0]);
+        if (src.epgUrl) {
+          ensurePlaylistPrimaryEpg(src.epgUrl, src.name, id, true).catch(() => {});
+        }
+        await syncSourceToFirestore(src);
+      } else if (
+        item.sourceType === 'xtream' &&
+        item.url &&
+        item.username &&
+        item.password
+      ) {
+        await handleAddXtream({
+          name: item.name,
+          serverUrl: item.url,
+          username: item.username,
+          password: item.password,
+          autoRefresh: true,
+          isLocked: item.lockWithPin,
+        });
+      } else if (item.sourceType === 'stalker' && item.url && item.macAddress) {
+        await handleAddStalker({
+          name: item.name,
+          portalUrl: item.url,
+          macAddress: item.macAddress,
+          autoRefresh: true,
+          isLocked: item.lockWithPin,
+        });
+      } else {
+        throw new Error('Nepodržana ili nepotpuna lista.');
+      }
+    },
+    [ensurePlaylistPrimaryEpg, handleAddM3uUrl, handleAddStalker, handleAddXtream],
+  );
+
   const pollWebImportSession = useCallback(
     async (sessionOverride?: WebImportSessionInfo | null) => {
       const sess = sessionOverride ?? webImportSession;
-      if (!sess) return 0;
-      const res = await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}`, {
-        headers: { 'x-session-token': sess.secretToken },
-      });
-      if (res.status === 404) {
-        setWebImportSession(null);
-        return 0;
-      }
-      if (!res.ok) return 0;
-      const data = (await res.json()) as { items?: WebImportQueuedItem[] };
-      const items = data.items || [];
-      if (items.length === 0) return 0;
+      if (!sess || webImportPollInFlightRef.current) return 0;
+      webImportPollInFlightRef.current = true;
+      try {
+        const res = await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}`, {
+          headers: { 'x-session-token': sess.secretToken },
+        });
+        if (res.status === 404) {
+          setWebImportSession(null);
+          return 0;
+        }
+        if (!res.ok) return 0;
+        const data = (await res.json()) as { items?: WebImportQueuedItem[] };
+        const items = data.items || [];
+        if (items.length === 0) return 0;
 
-      const consumedIds: string[] = [];
-      for (const item of items) {
-        try {
-          if (item.sourceType === 'm3u_url' && item.url) {
-            await handleAddM3uUrl({
-              name: item.name,
-              url: item.url,
-              epgUrl: item.epgUrl,
-              autoRefresh: true,
-              isLocked: item.lockWithPin,
-            });
-          } else if (item.sourceType === 'm3u_file' && item.rawM3uContent) {
-            const id = `webfile_${Date.now()}`;
-            const parsed = parseM3uClient(item.rawM3uContent, id);
-            if (parsed.channels.length === 0) {
-              throw new Error('U zalijepljenoj M3U listi nisu pronađeni streamovi.');
-            }
-            const shouldLock = Boolean(item.lockWithPin && playlistPinConfigRef.current);
-            const src: PlaylistSource = {
-              id,
-              name: item.name,
-              sourceType: 'm3u_file',
-              epgUrl: item.epgUrl || parsed.detectedEpgUrl || undefined,
-              autoRefresh: false,
-              channelCount: parsed.channels.length,
-              lastRefreshedIso: new Date().toISOString(),
-              rawM3uContent: item.rawM3uContent.slice(0, 400000),
-              isLocked: shouldLock,
-            };
-            loadedSourceIdsRef.current.add(id);
-            setSources((prev) => [...prev, src]);
-            setChannels((prev) => [...prev, ...parsed.channels]);
-            setSelectedSourceId(id);
-            if (!shouldLock && parsed.channels[0]) setActiveChannel(parsed.channels[0]);
-            if (src.epgUrl) {
-              ensurePlaylistPrimaryEpg(src.epgUrl, src.name, id, true).catch(() => {});
-            }
-            await syncSourceToFirestore(src);
-          } else if (
-            item.sourceType === 'xtream' &&
-            item.url &&
-            item.username &&
-            item.password
-          ) {
-            await handleAddXtream({
-              name: item.name,
-              serverUrl: item.url,
-              username: item.username,
-              password: item.password,
-              autoRefresh: true,
-              isLocked: item.lockWithPin,
-            });
-          } else if (item.sourceType === 'stalker' && item.url && item.macAddress) {
-            await handleAddStalker({
-              name: item.name,
-              portalUrl: item.url,
-              macAddress: item.macAddress,
-              autoRefresh: true,
-              isLocked: item.lockWithPin,
-            });
+        const consumedIds: string[] = [];
+        for (const item of items) {
+          try {
+            await importQueuedPlaylistItem(item);
+            consumedIds.push(item.id);
+            setWebImportNotice(`Uvezeno preko web sučelja: "${item.name}".`);
+          } catch (err) {
+            consumedIds.push(item.id);
+            setWebImportNotice(
+              `Greška pri uvozu "${item.name}": ${
+                err instanceof Error ? err.message : 'Neuspješan uvoz.'
+              }`,
+            );
           }
-          consumedIds.push(item.id);
-          setWebImportNotice(`Uvezeno preko web sučelja: "${item.name}".`);
-        } catch (err) {
-          consumedIds.push(item.id);
+        }
+
+        if (consumedIds.length > 0) {
+          await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}/consume`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-session-token': sess.secretToken,
+            },
+            body: JSON.stringify({ itemIds: consumedIds }),
+          }).catch(() => {});
+        }
+        return consumedIds.length;
+      } finally {
+        webImportPollInFlightRef.current = false;
+      }
+    },
+    [importQueuedPlaylistItem, webImportSession],
+  );
+
+  useEffect(() => {
+    const onLanImport = (ev: Event) => {
+      const customEv = ev as CustomEvent<WebImportQueuedItem>;
+      const payload = customEv.detail;
+      if (!payload || typeof payload !== 'object') return;
+      setWebImportNotice(`Primljena lista "${payload.name || 'IPTV'}" putem Wi-Fi mreže, učitavanje...`);
+      void importQueuedPlaylistItem(payload)
+        .then(() => {
+          setWebImportNotice(`Uvezeno preko lokalnog Wi-Fi sučelja: "${payload.name || 'IPTV'}".`);
+        })
+        .catch((err) => {
           setWebImportNotice(
-            `Greška pri uvozu "${item.name}": ${
+            `Greška pri uvozu "${payload.name || 'IPTV'}": ${
               err instanceof Error ? err.message : 'Neuspješan uvoz.'
             }`,
           );
-        }
-      }
-
-      if (consumedIds.length > 0) {
-        await fetch(`/api/web-import/session/${encodeURIComponent(sess.code)}/consume`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-session-token': sess.secretToken,
-          },
-          body: JSON.stringify({ itemIds: consumedIds }),
-        }).catch(() => {});
-      }
-      return consumedIds.length;
-    },
-    [
-      ensurePlaylistPrimaryEpg,
-      handleAddM3uUrl,
-      handleAddStalker,
-      handleAddXtream,
-      webImportSession,
-    ],
-  );
+        });
+    };
+    window.addEventListener('wizard-lan-import', onLanImport);
+    return () => window.removeEventListener('wizard-lan-import', onLanImport);
+  }, [importQueuedPlaylistItem]);
 
   useEffect(() => {
     if (!webImportSession) {

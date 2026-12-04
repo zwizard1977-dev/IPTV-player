@@ -23,11 +23,13 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
+    private lateinit var lanPairingServer: LanPairingServer
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var lastBackPressedMs: Long = 0L
@@ -46,6 +48,18 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
+
+        lanPairingServer = LanPairingServer(applicationContext) { payload ->
+            val quotedJson = JSONObject.quote(payload.toString())
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('wizard-lan-import', { detail: JSON.parse($quotedJson) }));",
+                        null
+                    )
+                }
+            }
+        }
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#070B12"))
@@ -166,6 +180,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::lanPairingServer.isInitialized) {
+            lanPairingServer.stop()
+        }
         webView.destroy()
         super.onDestroy()
     }
@@ -297,6 +314,21 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun exitApp() {
             runOnUiThread { finish() }
+        }
+
+        @JavascriptInterface
+        fun startLanPairing(): String {
+            return lanPairingServer.start().toString()
+        }
+
+        @JavascriptInterface
+        fun stopLanPairing() {
+            lanPairingServer.stop()
+        }
+
+        @JavascriptInterface
+        fun getLanPairingStatus(): String {
+            return lanPairingServer.getStatusJson().toString()
         }
     }
 }
